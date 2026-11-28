@@ -2124,3 +2124,16 @@ app.mount(
 
 # Run locally:
 # uvicorn app:app --reload
+
+
+# =========================================================
+# ADDED: market capture link (/api/capture?sport=...&key=ADMIN_KEY)
+# Kept at the very end so the new route is placed before the website files.
+# =========================================================
+
+import capture_markets
+_n = len(app.router.routes)
+app.include_router(capture_markets.router)
+_new = app.router.routes[_n:]
+del app.router.routes[_n:]
+app.router.routes[0:0] = _new
