@@ -110,6 +110,12 @@ def compact(result, offset=0, limit=40):
     if result.get("stopped"):
         lines.append("NOTE " + result["stopped"])
     for r in ms[offset: offset + limit]:
+        if any(k.startswith("pre:playerprops") for k in r["outcomes"]):
+            lines.append(
+                f'{r["market_id"]} | {_cut(" / ".join(r["names"]), 40)} | seen {r["events_seen"]} | '
+                f'PLAYER MARKET, {len(r["outcomes"])} outcomes, ids look like pre:playerprops:<match>:<player>:<n>'
+            )
+            continue
         outs = []
         for oid, labels in list(r["outcomes"].items())[:8]:
             outs.append(f"{oid}={_cut(labels[0] if labels else '', 18)}")
