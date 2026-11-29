@@ -16,6 +16,9 @@ This version sends requests EXACTLY the way the working SportyTips provider does
 
 NEW: 1UP / 2UP markets ("1X2 - 1UP", "1X2 - 2UP"). They are not in the event list, so
 up_pick() reads them from the event page by NAME (same method as the SportyTips provider).
+
+FIX: a selection reference is 'eventId|marketId|specifier|outcomeId', but a specifier can itself
+contain '|' (quarter and period markets, e.g. 'total=31.5|quarternr=1'). split_ref() reads it safely.
 """
 import os, re, json, time, threading
 from urllib.error import HTTPError, URLError
@@ -60,6 +63,14 @@ BLOCKED_MSG = ("SportyBet bot protection (HTTP 202) is blocking this server's co
 
 class _Retry(Exception):
     """Temporary problem (rate limit, network, bad JSON): worth trying again."""
+
+
+def split_ref(ref):
+    """'eventId|marketId|specifier|outcomeId' -> (eventId, marketId, specifier, outcomeId).
+    The specifier may contain '|' (e.g. 'total=31.5|quarternr=1'); event, market and outcome ids never do."""
+    event_id, market_id, rest = str(ref).split("|", 2)
+    specifier, outcome_id = rest.rsplit("|", 1)
+    return event_id, market_id, specifier, outcome_id
 
 
 def _http(method, path, params=None, body=None):
@@ -357,7 +368,7 @@ def book(selections):
     if len(refs) > 50: raise ValueError("SportyBet allows at most 50 legs per code. Split the ticket first.")
     items = []
     for ref in refs:
-        eid, mid, spec, oid = ref.split("|")
+        eid, mid, spec, oid = split_ref(ref)
         items.append({"eventId": eid, "marketId": mid, "specifier": spec, "outcomeId": oid})
 
     last = ""
