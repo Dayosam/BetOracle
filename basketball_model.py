@@ -21,7 +21,7 @@ import re
 import statistics
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor, wait
 
 import sportapi
@@ -157,6 +157,59 @@ def status_text(tid):
     return ", ".join(f"{k} x{v}" for k, v in c.most_common(4)) if c else "no games returned"
 
 
+HISTORY_DAYS = 45
+_IDX = {"t": 0.0, "data": None, "complete": False}
+
+
+def build_index(report=None, days=HISTORY_DAYS, budget=45):
+    """team_id -> that team's finished games from the last `days` days, read from the per-date game lists.
+    One request per day covers every team at once, and past days never change, so they are cached for a week.
+    (The per-team 'games' endpoint returns UPCOMING games for teams that are in season, so it cannot be used alone.)"""
+    now = time.time()
+    if _IDX["data"] is not None and now - _IDX["t"] < (3600 if _IDX["complete"] else 300):
+        if report is not None:
+            report["history_days"] = days if _IDX["complete"] else "partial"
+        return _IDX["data"]
+    today = datetime.now(timezone.utc).date()
+    dates = [today - timedelta(days=i) for i in range(1, days + 1)]
+
+    def load(d):
+        ttl = sportapi.H1 if (today - d).days <= 2 else sportapi.D7
+        return sportapi.get(f"/basketball/games/date/{d.isoformat()}", ttl).get("data", [])
+
+    pool = ThreadPoolExecutor(max_workers=8)
+    futs = [pool.submit(load, d) for d in dates]
+    wait(futs, timeout=budget)
+    pool.shutdown(wait=False, cancel_futures=True)
+    idx, loaded, errors, total = {}, 0, [], 0
+    for fu in futs:
+        if not fu.done():
+            continue
+        try:
+            rows = fu.result()
+        except Exception as e:
+            errors.append(f"{type(e).__name__}: {str(e)[:70]}")
+            continue
+        loaded += 1
+        for g in rows:
+            hs, as_ = (g.get("home") or {}).get("score"), (g.get("away") or {}).get("score")
+            if not _finished(g) or hs is None or as_ is None:
+                continue
+            total += 1
+            start = str(g.get("start") or "")
+            idx.setdefault(g["home"]["id"], []).append({"date": start, "pf": hs, "pa": as_})
+            idx.setdefault(g["away"]["id"], []).append({"date": start, "pf": as_, "pa": hs})
+    for rows in idx.values():
+        rows.sort(key=lambda r: r["date"], reverse=True)
+    _IDX.update(t=now, data=idx, complete=(loaded == days))
+    if report is not None:
+        report["history_days"] = f"{loaded}/{days}"
+        report["history_games"] = total
+        if errors:
+            report.setdefault("failed", []).extend(errors[:2])
+    return idx
+
+
 def projection(h_rows, a_rows, h_name, a_name):
     n = min(len(h_rows), len(a_rows))
     if n < MIN_GAMES:
@@ -180,33 +233,45 @@ def project_events(evs, budget=40, report=None):
     If a report dict is given it is filled with counts that explain every match that was left out."""
     mapping = find_games(evs, report)
     ids = sorted({t for pair in mapping.values() for t in pair})
-    pool = ThreadPoolExecutor(max_workers=8)
-    futs = {pool.submit(team_games, t): t for t in ids}
-    wait(list(futs), timeout=budget)
-    pool.shutdown(wait=False, cancel_futures=True)
-    rows, slow, failed = {}, 0, []
-    for fu, t in futs.items():
-        if not fu.done():
-            slow += 1
-            continue
-        try:
-            rows[t] = fu.result()
-        except Exception as e:
-            failed.append(f"{type(e).__name__}: {str(e)[:70]}")
-            print("BASKETBALL TEAM ERROR:", t, type(e).__name__, e, flush=True)
+    idx = build_index(report)
+    rows = {t: list(idx.get(t, []))[:N_GAMES] for t in ids}
+
+    # a team still short of games: also ask its own endpoint (it helps for teams that are out of season)
+    need = [t for t in ids if len(rows[t]) < MIN_GAMES]
+    slow, failed = 0, []
+    if need:
+        pool = ThreadPoolExecutor(max_workers=8)
+        futs = {pool.submit(team_games, t): t for t in need}
+        wait(list(futs), timeout=budget)
+        pool.shutdown(wait=False, cancel_futures=True)
+        for fu, t in futs.items():
+            if not fu.done():
+                slow += 1
+                continue
+            try:
+                have = {(r["date"][:10], r["pf"], r["pa"]) for r in rows[t]}
+                rows[t] += [r for r in fu.result() if (r["date"][:10], r["pf"], r["pa"]) not in have]
+                rows[t].sort(key=lambda r: r["date"], reverse=True)
+                rows[t] = rows[t][:N_GAMES]
+            except Exception as e:
+                failed.append(f"{type(e).__name__}: {str(e)[:70]}")
+                print("BASKETBALL TEAM ERROR:", t, type(e).__name__, e, flush=True)
+
     out, short = {}, []
     for e in evs:
         pair = mapping.get(e["event_id"])
-        if not pair or pair[0] not in rows or pair[1] not in rows:
+        if not pair:
             continue
         p = projection(rows[pair[0]], rows[pair[1]], e["home"], e["away"])
         if p:
             out[e["event_id"]] = p
         else:
             short.append(f"{e['home']} v {e['away']} ({len(rows[pair[0]])}/{len(rows[pair[1]])} games; "
-                         f"API returned: {status_text(pair[0])})")
+                         f"own endpoint returned: {status_text(pair[0])})")
     if report is not None:
-        report.update({"slow": slow, "failed": failed, "short": short})
+        report["slow"] = slow
+        report.setdefault("failed", []).extend(failed)
+        report["short"] = short
     return out
 
 
