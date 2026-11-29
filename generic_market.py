@@ -465,6 +465,9 @@ def predict_basketball(t, s, evs, when, count, target, g):
         lines = [f"Of {len(evs)} basketball matches: {report.get('matched', 0)} found in my stats provider "
                  f"({report.get('games_loaded', 0)} games listed there), {len(proj)} with enough finished games "
                  f"(a team needs {bm.MIN_GAMES})."]
+        if report.get("history_days") is not None:
+            lines.append(f"Past results read: {report.get('history_games', 'cached')} finished games from "
+                         f"{report['history_days']} recent days.")
         if report.get("unmatched"):
             lines.append("Not found in the stats provider, e.g.: " + "; ".join(report["unmatched"][:4]))
         if report.get("short"):
