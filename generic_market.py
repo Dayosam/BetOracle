@@ -457,11 +457,28 @@ def predict_basketball(t, s, evs, when, count, target, g):
     import basketball_model as bm
     relaxed = bool(re.search(r"\b(risky|risk|loose)\b", t))
     evs = evs[:24]
-    proj = bm.project_events(evs)
+    report = {}
+    proj = bm.project_events(evs, report=report)
+
+    def funnel():
+        """Where did the matches go? (so a thin ticket is never a mystery)"""
+        lines = [f"Of {len(evs)} basketball matches: {report.get('matched', 0)} found in my stats provider "
+                 f"({report.get('games_loaded', 0)} games listed there), {len(proj)} with enough finished games "
+                 f"(a team needs {bm.MIN_GAMES})."]
+        if report.get("unmatched"):
+            lines.append("Not found in the stats provider, e.g.: " + "; ".join(report["unmatched"][:4]))
+        if report.get("short"):
+            lines.append("Too few finished games, e.g.: " + "; ".join(report["short"][:3]))
+        if report.get("slow"):
+            lines.append(f"{report['slow']} team(s) were still loading, so asking again later may find more.")
+        if report.get("failed"):
+            lines.append("Errors: " + " | ".join(report["failed"][:2]))
+        if report.get("errors"):
+            lines.append("Errors: " + " | ".join(report["errors"][:2]))
+        return "\n".join(lines)
+
     if not proj:
-        return (f"I found {len(evs)} basketball matches on SportyBet for {when}, but my stats provider has no usable "
-                f"recent results for them (a team needs at least {bm.MIN_GAMES} finished games). "
-                f"I do not guess without data.")
+        return (f"No basketball match for {when} could be judged, and I do not guess without data.\n" + funnel())
     evs2 = [e for e in evs if e["event_id"] in proj][:16]
 
     pool = ThreadPoolExecutor(max_workers=4)
@@ -479,10 +496,10 @@ def predict_basketball(t, s, evs, when, count, target, g):
         by_family[fam].sort(key=lambda x: -x[1]["p"])
 
     if not any(by_family.values()):
-        return (f"{len(proj)} of {len(evs)} basketball matches had enough stats data, but no selection passed: "
+        return (f"{len(proj)} basketball matches had enough stats data, but no selection passed: "
                 f"I need a model chance of at least {bm.MIN_P:.0%}, odds of at least {bm.MIN_ODDS:.2f}, and a "
                 f"{bm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
-                f"Add \"risky\" to loosen it a little.")
+                f"Add \"risky\" to loosen it a little.\n" + funnel())
 
     legs, used = [], set()
 
@@ -517,8 +534,7 @@ def predict_basketball(t, s, evs, when, count, target, g):
     except Exception as ex:
         code_line = f"Ticket built, but SportyBet booking failed: {type(ex).__name__}: {ex}\nTotal odds {total}"
 
-    notes = [f"{len(proj)} of {len(evs)} matches had enough stats data. All picks include overtime, "
-             f"and each one has the model chance and confidence in its note."]
+    notes = [funnel(), "All picks include overtime, and each one has the model chance and confidence in its note."]
     if target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
@@ -556,7 +572,7 @@ def annotate_football_stat(legs, evs, sp, g):
     by_id = {e["event_id"]: e for e in evs}
     mine = [by_id[l["ref"].split("|", 1)[0]] for l in legs if l["ref"].split("|", 1)[0] in by_id]
     pairs = _football_pairs(mine, g, 12)
-    hist = fsm.load_histories(pairs, budget=40)
+    hist, _problems = fsm.load_histories(pairs, budget=45)
     fx_by_ev = {e["event_id"]: fx for e, fx in pairs}
     kept, dropped = [], []
     for l in legs:
@@ -586,15 +602,16 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
     names = ", ".join(fsm.LABEL[x] for x in wanted_stats)
     unsupported = sorted(sp["stats_set"] - set(fsm.API_KEY) - {"goals"})
 
-    pairs = _football_pairs(evs[:40], g, 8)
+    pairs = _football_pairs(evs[:40], g, 6)
     if not pairs:
         return (f"None of the first {min(len(evs), 40)} football matches for {when} are covered by my stats provider, "
                 f"so I cannot judge {names}. I do not guess. Try naming a league, for example \"Premier League\".")
-    hist = fsm.load_histories(pairs, budget=40)
-    usable = [(e, fx) for e, fx in pairs if hist.get(fx["home_id"]) and hist.get(fx["away_id"])]
+    hist, problems = fsm.load_histories(pairs, budget=45)
+    usable = [(e, fx) for e, fx in pairs
+              if fsm.usable_history(hist.get(fx["home_id"])) and fsm.usable_history(hist.get(fx["away_id"]))]
     if not usable:
         return (f"I found {len(pairs)} matches my stats provider covers, but the per-match statistics for {names} "
-                f"did not load (or the teams are not in a league table I can read). Ask again in a minute.")
+                f"are not available for them yet. " + fsm.explain(problems, len(hist), len(hist) + len(problems["timeout"]) + len(problems["errors"])))
 
     pool = ThreadPoolExecutor(max_workers=4)
     futs = {pool.submit(sportybet.event_markets, e["event_id"]): (e, fx) for e, fx in usable}
@@ -602,11 +619,12 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
     pool.shutdown(wait=False, cancel_futures=True)
 
     by_stat = {k: [] for k in wanted_stats}
+    diag = {}
     for fu, (e, fx) in futs.items():
         if not fu.done() or fu.exception():
             continue
         best = fsm.best_per_stat(fsm.candidates_for_event(e, hist[fx["home_id"]], hist[fx["away_id"]],
-                                                           fu.result(), set(wanted_stats), relaxed))
+                                                           fu.result(), set(wanted_stats), relaxed, diag))
         for stat, c in best.items():
             by_stat[stat].append((e, c))
     for k in by_stat:
@@ -615,8 +633,8 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
     if not any(by_stat.values()):
         return (f"{len(usable)} matches had enough statistics for {names}, but no selection passed: I need a model "
                 f"chance of at least {fsm.MIN_P:.0%}, odds of at least {fsm.MIN_ODDS:.2f}, and a "
-                f"{fsm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
-                f"Add \"risky\" to loosen it a little.")
+                f"{fsm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance.\n"
+                + fsm.diag_text(diag, wanted_stats) + "\nAdd \"risky\" to loosen it a little.")
 
     if not count and not target:
         count = 5
@@ -655,6 +673,10 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
 
     notes = [f"{len(usable)} matches had enough statistics. Full-match totals only; each pick has its model chance "
              f"and confidence in its note."]
+    missing = [x for x in wanted_stats if not any(l["market"] and fsm.classify_stat(l) == x for l in legs)]
+    if missing and len(wanted_stats) > 1:
+        notes.append("Nothing passed for some of what you asked:\n" + fsm.diag_text(
+            {k: v for k, v in diag.items() if k in missing}, missing))
     if unsupported:
         notes.append("No statistics exist in my data for: " + ", ".join(unsupported) + " (left out).")
     if target and total < target * 0.9:
