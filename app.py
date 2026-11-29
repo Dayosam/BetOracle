@@ -2137,3 +2137,11 @@ app.include_router(capture_markets.router)
 _new = app.router.routes[_n:]
 del app.router.routes[_n:]
 app.router.routes[0:0] = _new
+
+
+# =========================================================
+# ADDED: odds-only matcher for basketball, hockey and extra football markets
+# =========================================================
+
+import generic_market
+generic_market.install(globals())
