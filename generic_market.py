@@ -535,23 +535,23 @@ def predict_basketball(t, s, evs, when, count, target, g):
             by_family[fam].append((e, c))
     for fam in by_family:
         by_family[fam].sort(key=lambda x: -x[1]["p"])
+    passed = {fam: len(by_family[fam]) for fam in by_family}
 
     if not any(by_family.values()):
         return (f"{len(proj)} basketball matches had enough stats data, but no selection passed: "
-                f"I need a model chance of at least {bm.MIN_P:.0%}, odds of at least {bm.MIN_ODDS:.2f}, and a "
+                f"I need a model chance of at least {bm.MIN_P:.0%}, odds between {bm.MIN_ODDS:.2f} and {bm.MAX_ODDS:.2f}, and a "
                 f"{bm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
                 f"Add \"risky\" to loosen it a little.\n" + funnel())
 
     legs, used = [], set()
 
     if target:
-        # one best candidate per match, then the group of matches whose total odds land closest to the target
+        # one candidate per match: a points total if one passed, else the winner, else the handicap.
+        # (picking the highest chance instead would always favour winner and handicap, whose chances run higher)
         per_match = {}
-        for fam in by_family:
+        for fam in ("handicap", "winner", "total"):
             for e, c in by_family[fam]:
-                cur = per_match.get(e["event_id"])
-                if cur is None or c["p"] > cur[1]["p"]:
-                    per_match[e["event_id"]] = (e, c)
+                per_match[e["event_id"]] = (e, c)
         pool_ = sorted(per_match.values(), key=lambda x: -x[1]["p"])[:16]
         chosen = _best_subset(pool_, target)
         legs = [c["leg"] for _, c in chosen]
@@ -588,7 +588,9 @@ def predict_basketball(t, s, evs, when, count, target, g):
     except Exception as ex:
         code_line = f"Ticket built, but SportyBet booking failed: {type(ex).__name__}: {ex}\nTotal odds {total}"
 
-    notes = [funnel(), "All picks include overtime, and each one has the model chance and confidence in its note."]
+    notes = [funnel(), f"Passed the checks: {passed['total']} points totals, {passed['winner']} winners, "
+                       f"{passed['handicap']} handicaps (one best of each type per match).",
+             "All picks include overtime, and each one has the model chance and confidence in its note."]
     if target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
