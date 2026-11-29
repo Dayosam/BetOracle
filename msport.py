@@ -2,7 +2,10 @@
 so legs move between them by copying ids. Nothing is matched by team name and nothing is invented.
 Endpoints (captured with Proxyman):
   GET  https://www.msport.com/api/ng/orders/share/creator?shareCode={code}      read a booking code
-  POST https://www.msport.com/api/ng/orders/real-sports/order/share            create a booking code"""
+  POST https://www.msport.com/api/ng/orders/real-sports/order/share            create a booking code
+
+FIX: a ref is 'eventId|marketId|specifier|outcomeId' and the specifier can contain '|'
+(quarter and period markets), so it is split from both ends instead of on every '|'."""
 import re, httpx
 
 BASE = "https://www.msport.com/api/ng"
@@ -42,13 +45,19 @@ def read_msport_code(share_code):
         raise LookupError("MSport returned no selections for that code. It may be invalid or expired.")
     return slip
 
+def split_ref(ref):
+    """'eventId|marketId|specifier|outcomeId' -> 4 parts. The specifier may contain '|'."""
+    eid, mid, rest = ref.split("|", 2)
+    spec, oid = rest.rsplit("|", 1)
+    return eid, mid, spec, oid
+
 def create_msport_code(selections):
     """Create a real MSport booking code (stakes nothing). Each selection needs the ref 'eventId|marketId|specifier|outcomeId'."""
     items = []
     for s in selections:
         ref = s.get("ref") or ""
-        if ref.count("|") != 3: raise ValueError(f"Selection {s.get('home')} v {s.get('away')} has no valid ref.")
-        eid, mid, spec, oid = ref.split("|")
+        if ref.count("|") < 3: raise ValueError(f"Selection {s.get('home')} v {s.get('away')} has no valid ref.")
+        eid, mid, spec, oid = split_ref(ref)
         if not eid.startswith("sr:match:"): raise ValueError(f"{eid} is not a Sportradar match id, so MSport cannot take it.")
         items.append({"eventId": eid, "marketId": mid, "outcomeId": oid, "specifier": spec})
     data = _http("POST", "/orders/real-sports/order/share", json={"selections": items})
