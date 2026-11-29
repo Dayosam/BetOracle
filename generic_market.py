@@ -689,6 +689,35 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
         [{**x, "kickoff_short": g["kick_short"]({"kickoff_utc": x["kickoff"]})} for x in legs])])
 
 
+def _bb_sample_report(name):
+    """What does the stats API return for one basketball team's games? (explains '0 games')"""
+    import sportapi
+    from collections import Counter
+    from datetime import timedelta
+    name = (name or "").lower().strip()
+    found = None
+    for off in (0, 1):
+        d = (datetime.now(timezone.utc) + timedelta(days=off)).date().isoformat()
+        for gm_ in sportapi.get(f"/basketball/games/date/{d}", sportapi.H1).get("data", []):
+            for side in ("home", "away"):
+                if name and name in str((gm_.get(side) or {}).get("name", "")).lower():
+                    found = (gm_[side]["id"], gm_[side]["name"])
+                    break
+            if found:
+                break
+        if found:
+            break
+    if not found:
+        return {"error": f"no basketball game today or tomorrow with a team named '{name}'"}
+    data = sportapi.get(f"/basketball/teams/{found[0]}/games?limit=30", sportapi.H6).get("data", [])
+    trim = lambda x: {k: x.get(k) for k in ("status", "start")} | {"home": x.get("home"), "away": x.get("away")}
+    return {"team": found[1], "games_returned": len(data),
+            "statuses": dict(Counter(str(x.get("status")) for x in data)),
+            "with_both_scores": sum(1 for x in data if (x.get("home") or {}).get("score") is not None
+                                    and (x.get("away") or {}).get("score") is not None),
+            "first_two": [trim(x) for x in data[:2]], "last_two": [trim(x) for x in data[-2:]]}
+
+
 def _stats_keys_report():
     """What per-match statistics does the stats API really give for football? (decides which markets can be predicted)"""
     import sportapi
@@ -746,6 +775,18 @@ def install(g):
 
     g["handle"] = handle
 
+    # every ticket, old flow and new: legs arranged by kickoff time, in the reply, the booking and the ticket image
+    orig_book = g["book_legs"]
+
+    def book_sorted(legs, s):
+        key = lambda x: (x.get("kickoff") or "", x.get("home") or "")
+        legs.sort(key=key)
+        if s.get("ticket") is not legs:
+            s["ticket"].sort(key=key)
+        return orig_book(legs, s)
+
+    g["book_legs"] = book_sorted
+
     app = g.get("app")
     if app is not None:
         import os
@@ -758,7 +799,15 @@ def install(g):
             except Exception as e:
                 return {"error": f"{type(e).__name__}: {e}"}
 
-        app.add_api_route("/api/stats-keys", stats_keys, methods=["GET"])
-        route = app.router.routes.pop()
-        app.router.routes.insert(0, route)
+        def bb_sample(key: str = "", name: str = ""):
+            if not key or key != os.getenv("ADMIN_KEY", ""):
+                return {"error": "wrong key"}
+            try:
+                return _bb_sample_report(name)
+            except Exception as e:
+                return {"error": f"{type(e).__name__}: {e}"}
+
+        for path, fn in (("/api/stats-keys", stats_keys), ("/api/bb-sample", bb_sample)):
+            app.add_api_route(path, fn, methods=["GET"])
+            app.router.routes.insert(0, app.router.routes.pop())
     print("generic_market installed", flush=True)
