@@ -1,0 +1,256 @@
+"""Basketball predictions from recent final scores (SportAPI), compared with SportyBet's real odds.
+
+What it uses (all real data, nothing invented):
+  - each team's last 10 finished games: points scored and points allowed (SportAPI)
+  - SportyBet's real market board for the match: totals, winner and handicap, all INCLUDING overtime
+
+The method, in plain words:
+  projected home points = average of (home points scored, away points allowed)
+  projected away points = average of (away points scored, home points allowed)
+  projected total / margin -> a normal-curve chance for each real SportyBet line
+A selection is only returned when
+  model chance >= 60%  AND  odds >= 1.20  AND  model chance beats SportyBet's implied chance by 2 points.
+Confidence = model chance x data coverage (games used / 10). If a team has fewer than 6 finished games,
+the match is skipped: no data, no prediction.
+
+Not in the model: injuries, lineups, rest days, home-court boost. The API's final scores are assumed to
+include overtime, which is why only the "incl. overtime" markets are judged.
+"""
+import math
+import re
+import statistics
+from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor, wait
+
+import sportapi
+from market_catalogue import classify, line_param
+
+N_GAMES = 10
+MIN_GAMES = 6
+MIN_P = 0.60
+MIN_EDGE = 0.02
+MIN_ODDS = 1.20
+SD_TOTAL_FLOOR = 8.0
+SD_MARGIN_FLOOR = 7.0
+DISCLAIMER = ("Based on final scores only (no injuries, lineups or rest days). "
+              "Confidence = model chance x games of data used / 10.")
+
+
+def _phi(x):
+    return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
+
+
+def _same(a, b):
+    na, nb = _norm(a), _norm(b)
+    if not na or not nb:
+        return False
+    if len(na) >= 4 and len(nb) >= 4 and (na in nb or nb in na):
+        return True
+    from difflib import SequenceMatcher
+    return SequenceMatcher(None, na, nb).ratio() >= 0.72
+
+
+def _ts(raw):
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+# ------------------------------------------------------------------
+# data: SportAPI games and each team's recent results
+# ------------------------------------------------------------------
+
+def find_games(evs):
+    """SportyBet event_id -> (home_team_id, away_team_id) on SportAPI, matched by kickoff time and team names."""
+    dates = sorted({datetime.fromtimestamp(e["ms"] / 1000, timezone.utc).date().isoformat() for e in evs})
+    games = []
+    for d in dates:
+        try:
+            rows = sportapi.get(f"/basketball/games/date/{d}", sportapi.H1).get("data", [])
+            games += [g for g in rows if g.get("status") == "NS"]
+        except Exception as e:
+            print("BASKETBALL GAMES ERROR:", d, type(e).__name__, e, flush=True)
+    mapping = {}
+    for e in evs:
+        for g in games:
+            ts = _ts(g.get("start"))
+            if ts is None or abs(ts * 1000 - e["ms"]) > 45 * 60 * 1000:
+                continue
+            if _same(e["home"], g["home"]["name"]) and _same(e["away"], g["away"]["name"]):
+                mapping[e["event_id"]] = (g["home"]["id"], g["away"]["id"])
+                break
+    return mapping
+
+
+def team_games(tid):
+    data = sportapi.get(f"/basketball/teams/{tid}/games?limit=30", sportapi.H6).get("data", [])
+    rows = []
+    for g in data:
+        if g.get("status") not in sportapi.FIN:
+            continue
+        hs, as_ = g["home"].get("score"), g["away"].get("score")
+        if hs is None or as_ is None:
+            continue
+        home = g["home"]["id"] == tid
+        pf, pa = (hs, as_) if home else (as_, hs)
+        rows.append({"date": str(g.get("start") or ""), "pf": pf, "pa": pa})
+    rows.sort(key=lambda r: r["date"], reverse=True)
+    return rows[:N_GAMES]
+
+
+def projection(h_rows, a_rows, h_name, a_name):
+    n = min(len(h_rows), len(a_rows))
+    if n < MIN_GAMES:
+        return None
+    mean = lambda rows, k: sum(r[k] for r in rows) / len(rows)
+    h_pf, h_pa, a_pf, a_pa = mean(h_rows, "pf"), mean(h_rows, "pa"), mean(a_rows, "pf"), mean(a_rows, "pa")
+    mu_h, mu_a = (h_pf + a_pa) / 2, (a_pf + h_pa) / 2
+    totals = [r["pf"] + r["pa"] for r in h_rows + a_rows]
+    margins = [r["pf"] - r["pa"] for r in h_rows + a_rows]
+    return {
+        "n": n, "h_name": h_name, "a_name": a_name,
+        "h_pf": h_pf, "h_pa": h_pa, "a_pf": a_pf, "a_pa": a_pa,
+        "mu_total": mu_h + mu_a, "mu_margin": mu_h - mu_a,
+        "sd_total": max(statistics.pstdev(totals), SD_TOTAL_FLOOR),
+        "sd_margin": max(statistics.pstdev(margins), SD_MARGIN_FLOOR),
+    }
+
+
+def project_events(evs, budget=40):
+    """event_id -> projection, only for matches where both teams have enough finished games."""
+    mapping = find_games(evs)
+    ids = sorted({t for pair in mapping.values() for t in pair})
+    pool = ThreadPoolExecutor(max_workers=8)
+    futs = {pool.submit(team_games, t): t for t in ids}
+    wait(list(futs), timeout=budget)
+    pool.shutdown(wait=False, cancel_futures=True)
+    rows = {}
+    for fu, t in futs.items():
+        try:
+            if fu.done():
+                rows[t] = fu.result()
+        except Exception as e:
+            print("BASKETBALL TEAM ERROR:", t, type(e).__name__, e, flush=True)
+    out = {}
+    for e in evs:
+        pair = mapping.get(e["event_id"])
+        if not pair or pair[0] not in rows or pair[1] not in rows:
+            continue
+        p = projection(rows[pair[0]], rows[pair[1]], e["home"], e["away"])
+        if p:
+            out[e["event_id"]] = p
+    return out
+
+
+# ------------------------------------------------------------------
+# chances
+# ------------------------------------------------------------------
+
+def p_total(proj, line, side):
+    p_over = 1 - _phi((line - proj["mu_total"]) / proj["sd_total"])
+    return p_over if side == "over" else 1 - p_over
+
+
+def p_winner(proj, side):
+    p_home = _phi(proj["mu_margin"] / proj["sd_margin"])
+    return p_home if side == "home" else 1 - p_home
+
+
+def p_handicap(proj, side, h):
+    m = proj["mu_margin"] if side == "home" else -proj["mu_margin"]
+    return _phi((m + h) / proj["sd_margin"])
+
+
+def confidence(proj, p):
+    return round(100 * p * min(1.0, proj["n"] / N_GAMES))
+
+
+def _lead(proj):
+    return (f"{proj['h_name']} average {proj['h_pf']:.0f} scored / {proj['h_pa']:.0f} allowed, "
+            f"{proj['a_name']} {proj['a_pf']:.0f} / {proj['a_pa']:.0f} over their last {proj['n']} games.")
+
+
+def note_total(proj, side, line, p, odds=None):
+    imp = f" vs SportyBet's implied {1 / odds:.0%}" if odds else ""
+    return (f"{_lead(proj)} Projected total {proj['mu_total']:.1f} (give or take {proj['sd_total']:.0f}). "
+            f"Model chance of {side} {line:g}: {p:.0%}{imp}. Confidence {confidence(proj, p)}%. {DISCLAIMER}")
+
+
+# ------------------------------------------------------------------
+# real SportyBet board -> candidates
+# ------------------------------------------------------------------
+
+def candidates_for_event(ev, proj, markets, relaxed=False):
+    min_p = MIN_P - 0.05 if relaxed else MIN_P
+    min_edge = -0.02 if relaxed else MIN_EDGE
+    out = []
+    for m in markets:
+        if m.get("status") not in (None, 0):
+            continue
+        outs = m.get("outcomes") or []
+        labels = [str(o.get("desc") or "").strip().lower() for o in outs]
+        c = classify("basketball", m.get("desc"), ev["home"], ev["away"], [o.get("id") for o in outs])
+        if c["player_market"] or c["combined"] or c["period"] != "full" or c["scope"] != "match" or c["includes_ot"] is not True:
+            continue
+        spec = m.get("specifier") or ""
+        sd = line_param(spec)
+        for o, lab in zip(outs, labels):
+            if o.get("isActive") in (False, 0):
+                continue
+            try:
+                odds = float(o["odds"])
+            except Exception:
+                continue
+            fam = p = None
+            if isinstance(sd.get("total"), float) and (lab.startswith("over") or lab.startswith("under")):
+                side = "over" if lab.startswith("over") else "under"
+                fam, p = "total", p_total(proj, sd["total"], side)
+                why = note_total(proj, side, sd["total"], p, odds)
+            elif c["kind"] == "winner" and set(labels) == {"home", "away"}:
+                fam, p = "winner", p_winner(proj, lab)
+                team = proj["h_name"] if lab == "home" else proj["a_name"]
+                why = (f"{_lead(proj)} Projected margin {proj['mu_margin']:+.1f} for {proj['h_name']}. "
+                       f"Model chance {team} win (incl. overtime): {p:.0%} vs SportyBet's implied {1 / odds:.0%}. "
+                       f"Confidence {confidence(proj, p)}%. {DISCLAIMER}")
+            elif c["kind"] == "handicap" and lab.startswith(("home", "away")):
+                mm = re.search(r"\(([+-]?\d+(?:\.\d+)?)\)", lab)
+                if not mm:
+                    continue
+                side, h = ("home" if lab.startswith("home") else "away"), float(mm.group(1))
+                fam, p = "handicap", p_handicap(proj, side, h)
+                team = proj["h_name"] if side == "home" else proj["a_name"]
+                why = (f"{_lead(proj)} Projected margin {proj['mu_margin']:+.1f} for {proj['h_name']}. "
+                       f"Model chance {team} cover {h:+g} (incl. overtime): {p:.0%} vs SportyBet's implied {1 / odds:.0%}. "
+                       f"Confidence {confidence(proj, p)}%. {DISCLAIMER}")
+            if fam is None or odds < MIN_ODDS or p < min_p or p - 1 / odds < min_edge:
+                continue
+            out.append({
+                "family": fam, "p": p, "odds": odds, "ev": p * odds - 1,
+                "leg": {
+                    "home": ev["home"], "away": ev["away"],
+                    "kickoff": datetime.fromtimestamp(ev["ms"] / 1000, timezone.utc).isoformat(),
+                    "sport": "basketball",
+                    "ref": f'{ev["event_id"]}|{m.get("id")}|{spec}|{o.get("id")}',
+                    "market": str(m.get("desc") or ""), "pick": str(o.get("desc") or ""),
+                    "show": f'{m.get("desc")}: {o.get("desc")}', "odds": odds, "reason": why,
+                    "league": ev.get("league", ""), "country": ev.get("country", ""), "tournament": ev.get("tournament", ""),
+                },
+            })
+    return out
+
+
+def best_per_family(cands):
+    """One best candidate (highest expected value) for each family of one match."""
+    best = {}
+    for c in cands:
+        if c["family"] not in best or c["ev"] > best[c["family"]]["ev"]:
+            best[c["family"]] = c
+    return best
