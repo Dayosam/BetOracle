@@ -293,8 +293,11 @@ def build(t, s, sp, g):
     evs = sorted((p["_ev"] for p in pseudo), key=lambda e: e["ms"])
 
     sent = s.setdefault("sent", set())
+    s["_excluded_n"] = 0
     if not re.search(r"\b(same|again|repeat)\b", t):
+        before_n = len(evs)
         evs = [e for e in evs if e["event_id"] not in sent]
+        s["_excluded_n"] = before_n - len(evs)
 
     # big leagues first: they are the ones SportyBet adds corners, goal kicks, cards and so on to
     top = set(("champions league", "europa league", "conference league", "nba", "euroleague", "nhl", "ahl", "khl"))
@@ -452,11 +455,21 @@ def annotate_basketball(legs, evs, sp):
     return kept, dropped
 
 
+def _closest(legs, target, prod):
+    """If dropping one leg gets the total closer to the target, drop it."""
+    best = list(legs)
+    for i in range(len(legs)):
+        trial = legs[:i] + legs[i + 1:]
+        if trial and abs(prod(trial) - target) < abs(prod(best) - target):
+            best = trial
+    return best
+
+
 def predict_basketball(t, s, evs, when, count, target, g):
     """Different stats-based picks (totals, winner, handicap, all incl. overtime) from real SportyBet boards."""
     import basketball_model as bm
     relaxed = bool(re.search(r"\b(risky|risk|loose)\b", t))
-    evs = evs[:24]
+    evs = evs[:150]
     report = {}
     proj = bm.project_events(evs, report=report)
 
@@ -466,8 +479,15 @@ def predict_basketball(t, s, evs, when, count, target, g):
                  f"({report.get('games_loaded', 0)} games listed there), {len(proj)} with enough finished games "
                  f"(a team needs {bm.MIN_GAMES})."]
         if report.get("history_days") is not None:
-            lines.append(f"Past results read: {report.get('history_games', 'cached')} finished games from "
+            lines.append(f"Past results read: {report.get('history_games', 0)} finished games from "
                          f"{report['history_days']} recent days.")
+            m = re.match(r"(\d+)/(\d+)$", str(report["history_days"]))
+            if m and int(m.group(1)) < int(m.group(2)):
+                lines.append("Only part of the recent days loaded (the stats server is slow). Ask again in a minute: "
+                             "the rest loads next time and the days already loaded are remembered.")
+        if s.get("_excluded_n"):
+            lines.append(f"{s['_excluded_n']} basketball matches were left out because I already put them in an "
+                         f"earlier ticket in this chat. Say \"reset matches\" to use them again.")
         if report.get("unmatched"):
             lines.append("Not found in the stats provider, e.g.: " + "; ".join(report["unmatched"][:4]))
         if report.get("short"):
@@ -523,6 +543,12 @@ def predict_basketball(t, s, evs, when, count, target, g):
                 used.add(e["event_id"])
                 progress = True
                 break
+
+    # if the total overshoots the target, drop a leg when that lands closer
+    if target and len(legs) > 1 and g["prod"](legs) > target:
+        legs = _closest(legs, target, g["prod"])
+        kept = {(l["home"], l["away"]) for l in legs}
+        used = {e["event_id"] for e in evs2 if (e["home"], e["away"]) in kept}
 
     s["ticket"][:] = legs
     s["slips"] = []
@@ -676,6 +702,9 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
 
     notes = [f"{len(usable)} matches had enough statistics. Full-match totals only; each pick has its model chance "
              f"and confidence in its note."]
+    if s.get("_excluded_n"):
+        notes.append(f"{s['_excluded_n']} matches were left out because I already put them in an earlier ticket "
+                     f"in this chat. Say \"reset matches\" to use them again.")
     missing = [x for x in wanted_stats if not any(l["market"] and fsm.classify_stat(l) == x for l in legs)]
     if missing and len(wanted_stats) > 1:
         notes.append("Nothing passed for some of what you asked:\n" + fsm.diag_text(
