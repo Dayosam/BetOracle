@@ -25,6 +25,10 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import sportybet
 from market_catalogue import classify, line_param
 
+BASKET_RE = r"\b(basket[\s-]?ball|bball|nba|euroleague|hoops)\b"
+HOCKEY_RE = r"\b(ice[\s-]*hockey|hockey|nhl|khl)\b"
+FOOTBALL_RE = r"\b(football|soccer)\b"
+
 NUM = {"1st": 1, "first": 1, "2nd": 2, "second": 2, "3rd": 3, "third": 3, "4th": 4, "fourth": 4}
 
 STAT_PATTERNS = [
@@ -71,9 +75,9 @@ def parse_generic(t):
     t = (t or "").lower()
 
     sport = "football"
-    if re.search(r"\b(basketball|nba|euroleague|hoops)\b", t):
+    if re.search(BASKET_RE, t):
         sport = "basketball"
-    elif re.search(r"\b(ice\s+hockey|hockey|nhl|khl)\b", t):
+    elif re.search(HOCKEY_RE, t):
         sport = "ice hockey"
 
     stat, explicit = None, False
@@ -258,9 +262,12 @@ def build(t, s, sp, g):
         return f"Which {sp['period']}? For example: \"{sport} 1st {sp['period']} total over 40.5\"."
 
     d_from, d_to, when = g["parse_dates"](t)
-    count, _ = g["parse_numbers"](t)
-    count = min(count or 5, 15)
+    count, target = g["parse_numbers"](t)
+    if count is None and target is None:
+        count = 5
+    count = min(count, 15) if count else None
     board_mode = sp["side"] is None or sp["line"] is None
+    list_mode = board_mode and sport != "football" and not sp["stat_explicit"]
 
     ex = ThreadPoolExecutor(max_workers=1)
     fu = ex.submit(sportybet._events, sport)
@@ -287,16 +294,38 @@ def build(t, s, sp, g):
     if not re.search(r"\b(same|again|repeat)\b", t):
         evs = [e for e in evs if e["event_id"] not in sent]
 
+    # big leagues first: they are the ones SportyBet adds corners, goal kicks, cards and so on to
+    top = set(("champions league", "europa league", "conference league", "nba", "euroleague", "nhl", "ahl", "khl"))
+    for v in (g.get("TOP_LEAGUES") or {}).values():
+        top.update(v)
+    evs = sorted(evs, key=lambda e: (0 if any(k in (e.get("league") or "").lower() for k in top) else 1, e["ms"]))
+
     if not evs:
         return (f"SportyBet has no {'' if league_label == 'all leagues' else league_label + ' '}{sport} matches "
                 f"left for {when}. Try another day.")
 
-    cap = 6 if board_mode else min(max(count * 4, 8), 24)
+    if list_mode and sport == "basketball":
+        return predict_basketball(t, s, evs, when, count, target, g)
+
+    if list_mode:
+        rows = sorted(evs, key=lambda e: e["ms"])[:12]
+        lines = "\n".join(
+            f"- {g['kick_short']({'kickoff_utc': datetime.fromtimestamp(e['ms'] / 1000, timezone.utc).isoformat()})}"
+            f" {e['home']} v {e['away']} ({e.get('league', '')})" for e in rows)
+        return (f"{len(evs)} {sport} matches on SportyBet for {when}. First {len(rows)}:\n{lines}\n\n"
+                f"I can find real markets and odds for a market you name, for example:\n"
+                + ("- basketball total points over 160.5 including overtime\n- basketball 1st quarter over 40.5\n"
+                   if sport == "basketball" else
+                   "- hockey over 5.5\n- hockey 1st period over 1.5\n- hockey over 5.5 including overtime\n")
+                + f"Stats-based {sport} predictions are not built yet, so I do not pick sides for you.")
+
+    count = count or 5
+    cap = 30 if board_mode else min(max(count * 6, 12), 30)
     evs = evs[:cap]
 
     legs, board, checked, ot_alt_seen, errors = [], [], 0, [], 0
     for i in range(0, len(evs), 6):
-        if time.time() - t0 > 60 or (not board_mode and len(legs) >= count):
+        if time.time() - t0 > 60 or (not board_mode and len(legs) >= count) or (board_mode and len(board) >= 5):
             break
         batch = evs[i:i + 6]
         pool = ThreadPoolExecutor(max_workers=4)
@@ -340,6 +369,11 @@ def build(t, s, sp, g):
                 f"{board[0][1][len(board[0][1]) // 2]:g}\".")
 
     # ---- over / under + line given
+    dropped = []
+    if legs and sport == "basketball" and sp["period"] == "full" and sp["scope"] == "match" \
+            and sp["stat"] == "points" and ot_wanted(sp) is True:
+        legs, dropped = annotate_basketball(legs, evs, sp)
+
     if not legs:
         msg = (f"None of the {checked} {sport} matches I checked for {when} offer {label} {side_txt}"
                + (f" ({scope_txt})" if scope_txt else "") + " on SportyBet.")
@@ -353,6 +387,9 @@ def build(t, s, sp, g):
                     f"Say \"including overtime\" if you want it.")
         if errors:
             msg += f" ({errors} match page(s) did not load.)"
+        if dropped:
+            msg = (f"SportyBet offers {label} {side_txt} on {checked} matches, but my stats model does not back it:\n"
+                   + "\n".join(f"- {d}" for d in dropped[:6]))
         return msg
 
     s["ticket"][:] = legs
@@ -368,7 +405,11 @@ def build(t, s, sp, g):
     except Exception as e:
         code_line = f"Ticket built, but SportyBet booking failed: {type(e).__name__}: {e}\nTotal odds {total}"
 
-    notes = [NOTE_NO_STATS]
+    notes = []
+    if any(l["reason"] == NOTE_NO_STATS for l in legs):
+        notes.append(NOTE_NO_STATS)
+    for d in dropped[:5]:
+        notes.append(f"Left out, the stats model leans the other way: {d}")
     if scope_txt:
         notes.append(f"Settlement: {scope_txt}.")
     if len(legs) < count:
@@ -377,6 +418,130 @@ def build(t, s, sp, g):
     out = "\n\n".join([head, code_line, "\n".join(notes), "📊 **Picks**\n" + g["format_legs"](
         [{**x, "kickoff_short": g["kick_short"]({"kickoff_utc": x["kickoff"]})} for x in legs])])
     return out
+
+
+def annotate_basketball(legs, evs, sp):
+    """Checks explicit 'total points over/under X incl. overtime' picks against the model.
+    Keeps a pick when the model gives it at least 50%; drops it when the model leans the other way.
+    A match with no stats data is kept and keeps the no-stats note."""
+    import basketball_model as bm
+    by_id = {e["event_id"]: e for e in evs}
+    proj = bm.project_events([by_id[l["ref"].split("|", 1)[0]] for l in legs if l["ref"].split("|", 1)[0] in by_id])
+    kept, dropped = [], []
+    for l in legs:
+        pr = proj.get(l["ref"].split("|", 1)[0])
+        if not pr:
+            kept.append(l)
+            continue
+        p = bm.p_total(pr, sp["line"], sp["side"])
+        if p < 0.50:
+            dropped.append(f"{l['home']} v {l['away']}: model chance of {sp['side']} {sp['line']:g} is only {p:.0%} "
+                           f"(projected total {pr['mu_total']:.1f})")
+            continue
+        l["reason"] = bm.note_total(pr, sp["side"], sp["line"], p, l["odds"])
+        kept.append(l)
+    return kept, dropped
+
+
+def predict_basketball(t, s, evs, when, count, target, g):
+    """Different stats-based picks (totals, winner, handicap, all incl. overtime) from real SportyBet boards."""
+    import basketball_model as bm
+    relaxed = bool(re.search(r"\b(risky|risk|loose)\b", t))
+    evs = evs[:24]
+    proj = bm.project_events(evs)
+    if not proj:
+        return (f"I found {len(evs)} basketball matches on SportyBet for {when}, but my stats provider has no usable "
+                f"recent results for them (a team needs at least {bm.MIN_GAMES} finished games). "
+                f"I do not guess without data.")
+    evs2 = [e for e in evs if e["event_id"] in proj][:16]
+
+    pool = ThreadPoolExecutor(max_workers=4)
+    futs = {pool.submit(sportybet.event_markets, e["event_id"]): e for e in evs2}
+    wait(list(futs), timeout=40)
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    by_family = {"total": [], "winner": [], "handicap": []}
+    for fu, e in futs.items():
+        if not fu.done() or fu.exception():
+            continue
+        for fam, c in bm.best_per_family(bm.candidates_for_event(e, proj[e["event_id"]], fu.result(), relaxed)).items():
+            by_family[fam].append((e, c))
+    for fam in by_family:
+        by_family[fam].sort(key=lambda x: -x[1]["p"])
+
+    if not any(by_family.values()):
+        return (f"{len(proj)} of {len(evs)} basketball matches had enough stats data, but no selection passed: "
+                f"I need a model chance of at least {bm.MIN_P:.0%}, odds of at least {bm.MIN_ODDS:.2f}, and a "
+                f"{bm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
+                f"Add \"risky\" to loosen it a little.")
+
+    legs, used = [], set()
+
+    def done():
+        return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
+
+    progress = True
+    while progress and not done():
+        progress = False
+        for fam in ("total", "winner", "handicap"):
+            if done():
+                break
+            while by_family[fam]:
+                e, c = by_family[fam].pop(0)
+                if e["event_id"] in used:
+                    continue
+                legs.append(c["leg"])
+                used.add(e["event_id"])
+                progress = True
+                break
+
+    s["ticket"][:] = legs
+    s["slips"] = []
+    s["fresh"] = True
+    s.setdefault("sent", set()).update(used)
+
+    total = g["prod"](legs)
+    head = f"🎟 **Basketball stats picks: {len(legs)} leg{'s' if len(legs) != 1 else ''}, {total} odds**"
+    try:
+        item = g["book_legs"](legs, s)
+        code_line = f"📋 Code: [[code:{item['code']}]] — {item['games']} games, {item['odds']} odds."
+    except Exception as ex:
+        code_line = f"Ticket built, but SportyBet booking failed: {type(ex).__name__}: {ex}\nTotal odds {total}"
+
+    notes = [f"{len(proj)} of {len(evs)} matches had enough stats data. All picks include overtime, "
+             f"and each one has the model chance and confidence in its note."]
+    if target and total < target * 0.9:
+        notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
+                     f"not {target:g}. I do not lower the standard to hit a number.")
+    if count and len(legs) < count:
+        notes.append(f"You asked for {count} legs; only {len(legs)} passed.")
+
+    return "\n\n".join([head, code_line, "\n".join(notes), "📊 **Picks**\n" + g["format_legs"](
+        [{**x, "kickoff_short": g["kick_short"]({"kickoff_utc": x["kickoff"]})} for x in legs])])
+
+
+def _stats_keys_report():
+    """What per-match statistics does the stats API really give for football? (decides which markets can be predicted)"""
+    import sportapi
+    from datetime import timedelta
+    day = (datetime.now(timezone.utc) - timedelta(days=1)).date().isoformat()
+    rows = sportapi.get(f"/fixtures/date/{day}", sportapi.H1).get("data", [])
+    out, tried = [], 0
+    for f in rows:
+        if f.get("status") not in sportapi.FIN or not f.get("id"):
+            continue
+        tried += 1
+        st = sportapi.get(f"/fixtures/{f['id']}/stats", 86400)
+        if st.get("available"):
+            d = st.get("data") or {}
+            out.append({"match": f"{f.get('home_team')} v {f.get('away_team')}", "league": f.get("league_name"),
+                        "keys": sorted((d.get("home") or {}).keys())})
+        if len(out) >= 3 or tried >= 10:
+            break
+    keys = sorted({k for o in out for k in o["keys"]})
+    return {"day": day, "matches_with_stats": len(out), "all_keys": keys,
+            "has_goal_kicks": any("goal" in k and "kick" in k for k in keys),
+            "has_corners": any("corner" in k for k in keys)}
 
 
 def try_handle(msg, s, g):
@@ -388,8 +553,7 @@ def try_handle(msg, s, g):
         return None
     if re.search(r"\bbook\b", t) and re.search(r"\b(this|it|that|ticket|slip|now)\b", t) and not re.search(r"\d", t):
         return None
-    named = sum(bool(re.search(pat, t)) for pat in (
-        r"\b(football|soccer)\b", r"\b(basketball|nba|euroleague|hoops)\b", r"\b(ice\s+hockey|hockey|nhl|khl)\b"))
+    named = sum(bool(re.search(pat, t)) for pat in (FOOTBALL_RE, BASKET_RE, HOCKEY_RE))
     if named >= 2 or re.search(r"\b(different|all|every|multi|across|mixed)[\s-]+sports?\b", t):
         return MIXED_SPORTS_MSG
     sp = parse_generic(t)
@@ -412,4 +576,20 @@ def install(g):
         return r if r is not None else orig(msg, s)
 
     g["handle"] = handle
+
+    app = g.get("app")
+    if app is not None:
+        import os
+
+        def stats_keys(key: str = ""):
+            if not key or key != os.getenv("ADMIN_KEY", ""):
+                return {"error": "wrong key"}
+            try:
+                return _stats_keys_report()
+            except Exception as e:
+                return {"error": f"{type(e).__name__}: {e}"}
+
+        app.add_api_route("/api/stats-keys", stats_keys, methods=["GET"])
+        route = app.router.routes.pop()
+        app.router.routes.insert(0, route)
     print("generic_market installed", flush=True)
