@@ -44,14 +44,27 @@ def _norm(s):
     return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
 
 
+FILLER = {"bc", "bk", "sk", "fc", "kk", "bbc", "basket", "basketball", "club", "team", "the", "de", "ud", "cb", "ca", "sad"}
+
+
+def _tokens(s):
+    return {w for w in re.sub(r"[^a-z0-9 ]", " ", str(s or "").lower()).split() if w and w not in FILLER}
+
+
 def _same(a, b):
-    na, nb = _norm(a), _norm(b)
-    if not na or not nb:
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
         return False
-    if len(na) >= 4 and len(nb) >= 4 and (na in nb or nb in na):
+    # a women's / youth side is never the men's side
+    for tag in ("women", "w", "u18", "u19", "u20", "u21", "u23", "ii", "2"):
+        if (tag in ta) != (tag in tb):
+            return False
+    if ta <= tb or tb <= ta:
+        return True
+    if len(ta & tb) / max(len(ta), len(tb)) >= 0.6:
         return True
     from difflib import SequenceMatcher
-    return SequenceMatcher(None, na, nb).ratio() >= 0.72
+    return SequenceMatcher(None, "".join(sorted(ta)), "".join(sorted(tb))).ratio() >= 0.8
 
 
 def _ts(raw):
@@ -68,7 +81,7 @@ def _ts(raw):
 # data: SportAPI games and each team's recent results
 # ------------------------------------------------------------------
 
-def find_games(evs):
+def find_games(evs, report=None):
     """SportyBet event_id -> (home_team_id, away_team_id) on SportAPI, matched by kickoff time and team names."""
     dates = sorted({datetime.fromtimestamp(e["ms"] / 1000, timezone.utc).date().isoformat() for e in evs})
     games = []
@@ -78,15 +91,29 @@ def find_games(evs):
             games += [g for g in rows if g.get("status") == "NS"]
         except Exception as e:
             print("BASKETBALL GAMES ERROR:", d, type(e).__name__, e, flush=True)
-    mapping = {}
+            if report is not None:
+                report.setdefault("errors", []).append(f"games {d}: {type(e).__name__}: {str(e)[:80]}")
+    if report is not None:
+        report["games_loaded"] = len(games)
+    mapping, unmatched = {}, []
     for e in evs:
+        found = None
         for g in games:
             ts = _ts(g.get("start"))
-            if ts is None or abs(ts * 1000 - e["ms"]) > 45 * 60 * 1000:
+            if ts is None:
                 continue
-            if _same(e["home"], g["home"]["name"]) and _same(e["away"], g["away"]["name"]):
-                mapping[e["event_id"]] = (g["home"]["id"], g["away"]["id"])
+            gap = abs(ts * 1000 - e["ms"])
+            hs, as_ = _same(e["home"], g["home"]["name"]), _same(e["away"], g["away"]["name"])
+            if (gap <= 60 * 60 * 1000 and hs and as_) or (gap <= 15 * 60 * 1000 and (hs or as_)):
+                found = g
                 break
+        if found:
+            mapping[e["event_id"]] = (found["home"]["id"], found["away"]["id"])
+        else:
+            unmatched.append(f"{e['home']} v {e['away']}")
+    if report is not None:
+        report["matched"] = len(mapping)
+        report["unmatched"] = unmatched
     return mapping
 
 
@@ -124,22 +151,26 @@ def projection(h_rows, a_rows, h_name, a_name):
     }
 
 
-def project_events(evs, budget=40):
-    """event_id -> projection, only for matches where both teams have enough finished games."""
-    mapping = find_games(evs)
+def project_events(evs, budget=40, report=None):
+    """event_id -> projection, only for matches where both teams have enough finished games.
+    If a report dict is given it is filled with counts that explain every match that was left out."""
+    mapping = find_games(evs, report)
     ids = sorted({t for pair in mapping.values() for t in pair})
     pool = ThreadPoolExecutor(max_workers=8)
     futs = {pool.submit(team_games, t): t for t in ids}
     wait(list(futs), timeout=budget)
     pool.shutdown(wait=False, cancel_futures=True)
-    rows = {}
+    rows, slow, failed = {}, 0, []
     for fu, t in futs.items():
+        if not fu.done():
+            slow += 1
+            continue
         try:
-            if fu.done():
-                rows[t] = fu.result()
+            rows[t] = fu.result()
         except Exception as e:
+            failed.append(f"{type(e).__name__}: {str(e)[:70]}")
             print("BASKETBALL TEAM ERROR:", t, type(e).__name__, e, flush=True)
-    out = {}
+    out, short = {}, []
     for e in evs:
         pair = mapping.get(e["event_id"])
         if not pair or pair[0] not in rows or pair[1] not in rows:
@@ -147,6 +178,10 @@ def project_events(evs, budget=40):
         p = projection(rows[pair[0]], rows[pair[1]], e["home"], e["away"])
         if p:
             out[e["event_id"]] = p
+        else:
+            short.append(f"{e['home']} v {e['away']} ({len(rows[pair[0]])}/{len(rows[pair[1]])} games)")
+    if report is not None:
+        report.update({"slow": slow, "failed": failed, "short": short})
     return out
 
 
