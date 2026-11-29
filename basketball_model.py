@@ -10,7 +10,7 @@ The method, in plain words:
   projected total / margin -> a normal-curve chance for each real SportyBet line
 A selection is only returned when
   model chance >= 60%  AND  odds >= 1.20  AND  model chance beats SportyBet's implied chance by 2 points.
-Confidence = model chance x data coverage (games used / 10). If a team has fewer than 6 finished games,
+Confidence = model chance x data coverage (games used / 10). If a team has fewer than 4 finished games,
 the match is skipped: no data, no prediction.
 
 Not in the model: injuries, lineups, rest days, home-court boost. The API's final scores are assumed to
@@ -28,7 +28,7 @@ import sportapi
 from market_catalogue import classify, line_param
 
 N_GAMES = 10
-MIN_GAMES = 6
+MIN_GAMES = 4
 MIN_P = 0.60
 MIN_EDGE = 0.02
 MIN_ODDS = 1.20
@@ -166,10 +166,13 @@ def build_index(report=None, days=HISTORY_DAYS, budget=45):
     One request per day covers every team at once, and past days never change, so they are cached for a week.
     (The per-team 'games' endpoint returns UPCOMING games for teams that are in season, so it cannot be used alone.)"""
     now = time.time()
-    if _IDX["data"] is not None and now - _IDX["t"] < (3600 if _IDX["complete"] else 300):
+    if _IDX["data"] is not None and _IDX["complete"] and now - _IDX["t"] < 3600:
         if report is not None:
-            report["history_days"] = days if _IDX["complete"] else "partial"
+            report["history_days"] = f"{days}/{days}"
+            report["history_games"] = sum(len(v) for v in _IDX["data"].values()) // 2
         return _IDX["data"]
+    # an incomplete index is never reused: days that already loaded come back from the cache instantly,
+    # so trying again only fetches the days that are still missing
     today = datetime.now(timezone.utc).date()
     dates = [today - timedelta(days=i) for i in range(1, days + 1)]
 
@@ -237,7 +240,7 @@ def project_events(evs, budget=40, report=None):
     rows = {t: list(idx.get(t, []))[:N_GAMES] for t in ids}
 
     # a team still short of games: also ask its own endpoint (it helps for teams that are out of season)
-    need = [t for t in ids if len(rows[t]) < MIN_GAMES]
+    need = [t for t in ids if len(rows[t]) < MIN_GAMES][:40]
     slow, failed = 0, []
     if need:
         pool = ThreadPoolExecutor(max_workers=8)
