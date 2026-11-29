@@ -19,6 +19,8 @@ include overtime, which is why only the "incl. overtime" markets are judged.
 import math
 import re
 import statistics
+import time
+from collections import Counter
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, wait
 
@@ -117,13 +119,30 @@ def find_games(evs, report=None):
     return mapping
 
 
+STATUS_SEEN = {}      # team id -> Counter of the statuses the API returned (explains "0 games")
+NOT_FINISHED = ("ns", "scheduled", "not started", "live", "inprogress", "in progress", "postponed", "canceled",
+                "cancelled", "suspended", "interrupted", "abandoned", "delayed")
+
+
+def _finished(g):
+    """A game counts when the API says it is finished, or when it is in the past with both scores filled in."""
+    if g.get("status") in sportapi.FIN:
+        return True
+    if str(g.get("status") or "").strip().lower() in NOT_FINISHED:
+        return False
+    ts = _ts(g.get("start"))
+    return bool(ts and ts < time.time() and (g.get("home") or {}).get("score") is not None
+                and (g.get("away") or {}).get("score") is not None)
+
+
 def team_games(tid):
     data = sportapi.get(f"/basketball/teams/{tid}/games?limit=30", sportapi.H6).get("data", [])
+    STATUS_SEEN[tid] = Counter(str(g.get("status")) for g in data)
     rows = []
     for g in data:
-        if g.get("status") not in sportapi.FIN:
+        if not _finished(g):
             continue
-        hs, as_ = g["home"].get("score"), g["away"].get("score")
+        hs, as_ = (g.get("home") or {}).get("score"), (g.get("away") or {}).get("score")
         if hs is None or as_ is None:
             continue
         home = g["home"]["id"] == tid
@@ -131,6 +150,11 @@ def team_games(tid):
         rows.append({"date": str(g.get("start") or ""), "pf": pf, "pa": pa})
     rows.sort(key=lambda r: r["date"], reverse=True)
     return rows[:N_GAMES]
+
+
+def status_text(tid):
+    c = STATUS_SEEN.get(tid)
+    return ", ".join(f"{k} x{v}" for k, v in c.most_common(4)) if c else "no games returned"
 
 
 def projection(h_rows, a_rows, h_name, a_name):
@@ -179,7 +203,8 @@ def project_events(evs, budget=40, report=None):
         if p:
             out[e["event_id"]] = p
         else:
-            short.append(f"{e['home']} v {e['away']} ({len(rows[pair[0]])}/{len(rows[pair[1]])} games)")
+            short.append(f"{e['home']} v {e['away']} ({len(rows[pair[0]])}/{len(rows[pair[1]])} games; "
+                         f"API returned: {status_text(pair[0])})")
     if report is not None:
         report.update({"slow": slow, "failed": failed, "short": short})
     return out
