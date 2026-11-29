@@ -255,7 +255,7 @@ def _fmt_lines(lines, n=8):
 # the request
 # ------------------------------------------------------------------
 
-def build(t, s, sp, g):
+def build(t, s, sp, g, num=None):
     t0 = time.time()
     sport = sp["sport"]
     label = describe(sp)
@@ -264,12 +264,20 @@ def build(t, s, sp, g):
         return f"Which {sp['period']}? For example: \"{sport} 1st {sp['period']} total over 40.5\"."
 
     d_from, d_to, when = g["parse_dates"](t)
-    count, target = g["parse_numbers"](t)
-    if count is None and target is None:
-        count = 5
-    count = min(count, 15) if count else None
+    if num is not None:
+        count, target = num
+    else:
+        count, target = g["parse_numbers"](t)
     board_mode = sp["side"] is None or sp["line"] is None
     list_mode = board_mode and sport != "football" and not sp["stat_explicit"]
+    if count is None and target is None:
+        if sport == "basketball" and list_mode:
+            s["pending_bb"] = t
+            return ("How many odds do you want for your basketball ticket?\n\n"
+                    "Reply with a number, for example: 5, 10 or 20. "
+                    "(Or say \"5 legs\" if you want a number of games instead.)")
+        count = 5
+    count = min(count, 15) if count else None
 
     ex = ThreadPoolExecutor(max_workers=1)
     fu = ex.submit(sportybet._events, sport)
@@ -455,14 +463,24 @@ def annotate_basketball(legs, evs, sp):
     return kept, dropped
 
 
-def _closest(legs, target, prod):
-    """If dropping one leg gets the total closer to the target, drop it."""
-    best = list(legs)
-    for i in range(len(legs)):
-        trial = legs[:i] + legs[i + 1:]
-        if trial and abs(prod(trial) - target) < abs(prod(best) - target):
-            best = trial
-    return best
+def _best_subset(cands, target):
+    """cands: list of (event, candidate), one per match. Returns the group whose total odds land closest
+    to the target. Gaps within 1% count as equal, and then the group with the higher average model chance wins."""
+    n = len(cands)
+    odds = [c["odds"] for _, c in cands]
+    ps = [c["p"] for _, c in cands]
+    best_mask, best_key = 0, None
+    for mask in range(1, 1 << n):
+        prod, psum, k = 1.0, 0.0, 0
+        for i in range(n):
+            if (mask >> i) & 1:
+                prod *= odds[i]
+                psum += ps[i]
+                k += 1
+        key = (round(abs(prod - target) / target, 2), -psum / k)
+        if best_key is None or key < best_key:
+            best_mask, best_key = mask, key
+    return [cands[i] for i in range(n) if (best_mask >> i) & 1]
 
 
 def predict_basketball(t, s, evs, when, count, target, g):
@@ -526,29 +544,36 @@ def predict_basketball(t, s, evs, when, count, target, g):
 
     legs, used = [], set()
 
-    def done():
-        return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
+    if target:
+        # one best candidate per match, then the group of matches whose total odds land closest to the target
+        per_match = {}
+        for fam in by_family:
+            for e, c in by_family[fam]:
+                cur = per_match.get(e["event_id"])
+                if cur is None or c["p"] > cur[1]["p"]:
+                    per_match[e["event_id"]] = (e, c)
+        pool_ = sorted(per_match.values(), key=lambda x: -x[1]["p"])[:16]
+        chosen = _best_subset(pool_, target)
+        legs = [c["leg"] for _, c in chosen]
+        used = {e["event_id"] for e, _ in chosen}
+    else:
+        def done():
+            return bool(count and len(legs) >= count)
 
-    progress = True
-    while progress and not done():
-        progress = False
-        for fam in ("total", "winner", "handicap"):
-            if done():
-                break
-            while by_family[fam]:
-                e, c = by_family[fam].pop(0)
-                if e["event_id"] in used:
-                    continue
-                legs.append(c["leg"])
-                used.add(e["event_id"])
-                progress = True
-                break
-
-    # if the total overshoots the target, drop a leg when that lands closer
-    if target and len(legs) > 1 and g["prod"](legs) > target:
-        legs = _closest(legs, target, g["prod"])
-        kept = {(l["home"], l["away"]) for l in legs}
-        used = {e["event_id"] for e in evs2 if (e["home"], e["away"]) in kept}
+        progress = True
+        while progress and not done():
+            progress = False
+            for fam in ("total", "winner", "handicap"):
+                if done():
+                    break
+                while by_family[fam]:
+                    e, c = by_family[fam].pop(0)
+                    if e["event_id"] in used:
+                        continue
+                    legs.append(c["leg"])
+                    used.add(e["event_id"])
+                    progress = True
+                    break
 
     s["ticket"][:] = legs
     s["slips"] = []
@@ -567,7 +592,9 @@ def predict_basketball(t, s, evs, when, count, target, g):
     if target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
-    if count and len(legs) < count:
+    elif target and total > target * 1.1:
+        notes.append(f"{total} odds is the closest I could get to {target:g} with the picks that passed the checks.")
+    if count and not target and len(legs) < count:
         notes.append(f"You asked for {count} legs; only {len(legs)} passed.")
 
     return "\n\n".join([head, code_line, "\n".join(notes), "📊 **Picks**\n" + g["format_legs"](
@@ -777,6 +804,14 @@ def _stats_keys_report():
 def try_handle(msg, s, g):
     text = (msg or "").strip()
     t = text.lower()
+    pend = s.pop("pending_bb", None)
+    if pend and t:
+        m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(odds?|legs?|games?|picks?|selections?)?\s*", t)
+        if m:
+            n = float(m.group(1).replace(",", "."))
+            unit = m.group(2) or "odds"
+            num = (int(n), None) if unit.startswith(("leg", "game", "pick", "selection")) else (None, n)
+            return build(pend, s, parse_generic(pend), g, num=num)
     if not t or g["detect_code"](text):
         return None
     if re.search(r"\b(convert|remove|delete|drop|receipt|reset|forget|clear|start over)\b", t):
