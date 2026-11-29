@@ -80,13 +80,15 @@ def parse_generic(t):
     elif re.search(HOCKEY_RE, t):
         sport = "ice hockey"
 
-    stat, explicit = None, False
+    stat, explicit, stats_set, rest = None, False, set(), t
     for pat, name in STAT_PATTERNS:
-        if re.search(pat, t):
-            if name == "points" and sport != "basketball":
-                continue
-            stat, explicit = name, True
-            break
+        if name == "points" and sport != "basketball":
+            continue
+        if re.search(pat, rest):
+            stats_set.add(name)
+            rest = re.sub(pat, " ", rest)
+            if stat is None:
+                stat, explicit = name, True
     if stat is None:
         stat = "points" if sport == "basketball" else "goals"
 
@@ -127,7 +129,7 @@ def parse_generic(t):
     elif re.search(r"regulation|regular\s+time|excluding\s+(ot|overtime)|no\s+overtime|without\s+overtime", t):
         ot = False
 
-    return {"sport": sport, "stat": stat, "stat_explicit": explicit, "period": period, "pnum": pnum,
+    return {"sport": sport, "stat": stat, "stat_explicit": explicit, "stats_set": stats_set, "period": period, "pnum": pnum,
             "scope": scope, "side": side, "line": line, "ot": ot}
 
 
@@ -307,6 +309,11 @@ def build(t, s, sp, g):
     if list_mode and sport == "basketball":
         return predict_basketball(t, s, evs, when, count, target, g)
 
+    if sport == "football" and board_mode:
+        import football_stats_model as fsm
+        if sp["stats_set"] & set(fsm.API_KEY):
+            return predict_football_stats(t, s, sp, evs, when, count, target, g)
+
     if list_mode:
         rows = sorted(evs, key=lambda e: e["ms"])[:12]
         lines = "\n".join(
@@ -373,6 +380,8 @@ def build(t, s, sp, g):
     if legs and sport == "basketball" and sp["period"] == "full" and sp["scope"] == "match" \
             and sp["stat"] == "points" and ot_wanted(sp) is True:
         legs, dropped = annotate_basketball(legs, evs, sp)
+    elif legs and sport == "football" and sp["period"] == "full" and sp["stat"] in ("shots", "shots_on_target", "fouls", "tackles", "bookings"):
+        legs, dropped = annotate_football_stat(legs, evs, sp, g)
 
     if not legs:
         msg = (f"None of the {checked} {sport} matches I checked for {when} offer {label} {side_txt}"
@@ -510,6 +519,144 @@ def predict_basketball(t, s, evs, when, count, target, g):
 
     notes = [f"{len(proj)} of {len(evs)} matches had enough stats data. All picks include overtime, "
              f"and each one has the model chance and confidence in its note."]
+    if target and total < target * 0.9:
+        notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
+                     f"not {target:g}. I do not lower the standard to hit a number.")
+    if count and len(legs) < count:
+        notes.append(f"You asked for {count} legs; only {len(legs)} passed.")
+
+    return "\n\n".join([head, code_line, "\n".join(notes), "📊 **Picks**\n" + g["format_legs"](
+        [{**x, "kickoff_short": g["kick_short"]({"kickoff_utc": x["kickoff"]})} for x in legs])])
+
+
+def _football_pairs(evs, g, limit):
+    """SportyBet events -> (event, SportAPI fixture) for the matches my stats provider covers."""
+    dates = sorted({datetime.fromtimestamp(e["ms"] / 1000, timezone.utc).date() for e in evs})
+    fixtures = []
+    for d in dates:
+        try:
+            fixtures += g["sa_fixtures"](d)
+        except Exception as e:
+            print("FOOTBALL FIXTURES ERROR:", d, type(e).__name__, e, flush=True)
+    pairs = []
+    for e in evs:
+        fx = g["match_fixture"](e, fixtures)
+        if fx:
+            pairs.append((e, fx))
+        if len(pairs) >= limit:
+            break
+    return pairs
+
+
+def annotate_football_stat(legs, evs, sp, g):
+    """Checks an explicit 'shots / fouls / ... over X' pick against the model.
+    Kept when the model gives it at least 50%; dropped when it leans the other way; kept with the
+    no-stats note when there is no data for the match."""
+    import football_stats_model as fsm
+    by_id = {e["event_id"]: e for e in evs}
+    mine = [by_id[l["ref"].split("|", 1)[0]] for l in legs if l["ref"].split("|", 1)[0] in by_id]
+    pairs = _football_pairs(mine, g, 12)
+    hist = fsm.load_histories(pairs, budget=40)
+    fx_by_ev = {e["event_id"]: fx for e, fx in pairs}
+    kept, dropped = [], []
+    for l in legs:
+        fx = fx_by_ev.get(l["ref"].split("|", 1)[0])
+        h, a = (hist.get(fx["home_id"]), hist.get(fx["away_id"])) if fx else (None, None)
+        pr = fsm.projection(h, a, sp["stat"], sp["scope"]) if h and a else None
+        if not pr:
+            kept.append(l)
+            continue
+        po = fsm.p_over(pr, sp["line"])
+        p = po if sp["side"] == "over" else 1 - po
+        if p < 0.50:
+            dropped.append(f"{l['home']} v {l['away']}: model chance of {sp['side']} {sp['line']:g} is only {p:.0%} "
+                           f"(projected {pr['mu']:.1f})")
+            continue
+        l["reason"] = fsm.note(pr, sp["side"], sp["line"], p, l["odds"])
+        kept.append(l)
+    return kept, dropped
+
+
+def predict_football_stats(t, s, sp, evs, when, count, target, g):
+    """Different stats-based picks on shots, shots on target, fouls, tackles and yellow cards
+    from real SportyBet boards."""
+    import football_stats_model as fsm
+    relaxed = bool(re.search(r"\b(risky|risk|loose)\b", t))
+    wanted_stats = sorted(sp["stats_set"] & set(fsm.API_KEY))
+    names = ", ".join(fsm.LABEL[x] for x in wanted_stats)
+    unsupported = sorted(sp["stats_set"] - set(fsm.API_KEY) - {"goals"})
+
+    pairs = _football_pairs(evs[:40], g, 8)
+    if not pairs:
+        return (f"None of the first {min(len(evs), 40)} football matches for {when} are covered by my stats provider, "
+                f"so I cannot judge {names}. I do not guess. Try naming a league, for example \"Premier League\".")
+    hist = fsm.load_histories(pairs, budget=40)
+    usable = [(e, fx) for e, fx in pairs if hist.get(fx["home_id"]) and hist.get(fx["away_id"])]
+    if not usable:
+        return (f"I found {len(pairs)} matches my stats provider covers, but the per-match statistics for {names} "
+                f"did not load (or the teams are not in a league table I can read). Ask again in a minute.")
+
+    pool = ThreadPoolExecutor(max_workers=4)
+    futs = {pool.submit(sportybet.event_markets, e["event_id"]): (e, fx) for e, fx in usable}
+    wait(list(futs), timeout=30)
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    by_stat = {k: [] for k in wanted_stats}
+    for fu, (e, fx) in futs.items():
+        if not fu.done() or fu.exception():
+            continue
+        best = fsm.best_per_stat(fsm.candidates_for_event(e, hist[fx["home_id"]], hist[fx["away_id"]],
+                                                           fu.result(), set(wanted_stats), relaxed))
+        for stat, c in best.items():
+            by_stat[stat].append((e, c))
+    for k in by_stat:
+        by_stat[k].sort(key=lambda x: -x[1]["p"])
+
+    if not any(by_stat.values()):
+        return (f"{len(usable)} matches had enough statistics for {names}, but no selection passed: I need a model "
+                f"chance of at least {fsm.MIN_P:.0%}, odds of at least {fsm.MIN_ODDS:.2f}, and a "
+                f"{fsm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
+                f"Add \"risky\" to loosen it a little.")
+
+    if not count and not target:
+        count = 5
+    legs, used = [], set()
+
+    def done():
+        return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
+
+    progress = True
+    while progress and not done():
+        progress = False
+        for stat in wanted_stats:
+            if done():
+                break
+            while by_stat[stat]:
+                e, c = by_stat[stat].pop(0)
+                if e["event_id"] in used:
+                    continue
+                legs.append(c["leg"])
+                used.add(e["event_id"])
+                progress = True
+                break
+
+    s["ticket"][:] = legs
+    s["slips"] = []
+    s["fresh"] = True
+    s.setdefault("sent", set()).update(used)
+
+    total = g["prod"](legs)
+    head = f"🎟 **Football stats picks ({names}): {len(legs)} leg{'s' if len(legs) != 1 else ''}, {total} odds**"
+    try:
+        item = g["book_legs"](legs, s)
+        code_line = f"📋 Code: [[code:{item['code']}]] — {item['games']} games, {item['odds']} odds."
+    except Exception as ex:
+        code_line = f"Ticket built, but SportyBet booking failed: {type(ex).__name__}: {ex}\nTotal odds {total}"
+
+    notes = [f"{len(usable)} matches had enough statistics. Full-match totals only; each pick has its model chance "
+             f"and confidence in its note."]
+    if unsupported:
+        notes.append("No statistics exist in my data for: " + ", ".join(unsupported) + " (left out).")
     if target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
