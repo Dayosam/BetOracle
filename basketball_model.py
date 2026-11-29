@@ -9,7 +9,7 @@ The method, in plain words:
   projected away points = average of (away points scored, home points allowed)
   projected total / margin -> a normal-curve chance for each real SportyBet line
 A selection is only returned when
-  model chance >= 60%  AND  odds >= 1.20  AND  model chance beats SportyBet's implied chance by 2 points.
+  model chance >= 60%  AND  odds between 1.20 and 1.60  AND  model chance beats SportyBet's implied chance by 2 points.
 Confidence = model chance x data coverage (games used / 10). If a team has fewer than 4 finished games,
 the match is skipped: no data, no prediction.
 
@@ -32,6 +32,8 @@ MIN_GAMES = 4
 MIN_P = 0.60
 MIN_EDGE = 0.02
 MIN_ODDS = 1.20
+MAX_ODDS = 1.60          # safe mode: no single leg above this ("risky" raises it to MAX_ODDS_RISKY)
+MAX_ODDS_RISKY = 2.50
 SD_TOTAL_FLOOR = 8.0
 SD_MARGIN_FLOOR = 7.0
 DISCLAIMER = ("Based on final scores only (no injuries, lineups or rest days). "
@@ -319,6 +321,7 @@ def note_total(proj, side, line, p, odds=None):
 def candidates_for_event(ev, proj, markets, relaxed=False):
     min_p = MIN_P - 0.05 if relaxed else MIN_P
     min_edge = -0.02 if relaxed else MIN_EDGE
+    max_odds = MAX_ODDS_RISKY if relaxed else MAX_ODDS
     out = []
     for m in markets:
         if m.get("status") not in (None, 0):
@@ -358,7 +361,7 @@ def candidates_for_event(ev, proj, markets, relaxed=False):
                 why = (f"{_lead(proj)} Projected margin {proj['mu_margin']:+.1f} for {proj['h_name']}. "
                        f"Model chance {team} cover {h:+g} (incl. overtime): {p:.0%} vs SportyBet's implied {1 / odds:.0%}. "
                        f"Confidence {confidence(proj, p)}%. {DISCLAIMER}")
-            if fam is None or odds < MIN_ODDS or p < min_p or p - 1 / odds < min_edge:
+            if fam is None or odds < MIN_ODDS or odds > max_odds or p < min_p or p - 1 / odds < min_edge:
                 continue
             out.append({
                 "family": fam, "p": p, "odds": odds, "ev": p * odds - 1,
