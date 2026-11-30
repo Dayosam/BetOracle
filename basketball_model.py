@@ -46,7 +46,8 @@ def _norm(s):
     return re.sub(r"[^a-z0-9]", "", str(s or "").lower())
 
 
-FILLER = {"bc", "bk", "sk", "fc", "kk", "bbc", "basket", "basketball", "club", "team", "the", "de", "ud", "cb", "ca", "sad"}
+FILLER = {"bc", "bk", "sk", "fc", "kk", "bbc", "basket", "basketball", "basketbol", "basketbal", "baloncesto", "basquet",
+          "club", "team", "the", "de", "ud", "cb", "ca", "sad", "bb", "bsk", "kb"}
 
 
 def _tokens(s):
@@ -63,7 +64,9 @@ def _same(a, b):
             return False
     if ta <= tb or tb <= ta:
         return True
-    if len(ta & tb) / max(len(ta), len(tb)) >= 0.6:
+    # soft word match: "Konya" ~ "Konyaspor" (one word starts with the other, 4+ letters)
+    soft = sum(1 for x in ta if any(x == y or (len(x) >= 4 and len(y) >= 4 and (x.startswith(y) or y.startswith(x))) for y in tb))
+    if soft == min(len(ta), len(tb)) or soft / max(len(ta), len(tb)) >= 0.6:
         return True
     from difflib import SequenceMatcher
     return SequenceMatcher(None, "".join(sorted(ta)), "".join(sorted(tb))).ratio() >= 0.8
@@ -99,7 +102,7 @@ def find_games(evs, report=None):
         report["games_loaded"] = len(games)
     mapping, unmatched = {}, []
     for e in evs:
-        found = None
+        found, swapped = None, False
         for g in games:
             ts = _ts(g.get("start"))
             if ts is None:
@@ -109,10 +112,32 @@ def find_games(evs, report=None):
             if (gap <= 60 * 60 * 1000 and hs and as_) or (gap <= 15 * 60 * 1000 and (hs or as_)):
                 found = g
                 break
+            hs2, as2 = _same(e["home"], g["away"]["name"]), _same(e["away"], g["home"]["name"])
+            if gap <= 60 * 60 * 1000 and hs2 and as2:        # same game, teams listed the other way round
+                found, swapped = g, True
+                break
         if found:
-            mapping[e["event_id"]] = (found["home"]["id"], found["away"]["id"])
+            mapping[e["event_id"]] = ((found["away"]["id"], found["home"]["id"]) if swapped
+                                      else (found["home"]["id"], found["away"]["id"]))
         else:
             unmatched.append(f"{e['home']} v {e['away']}")
+            if report is not None:
+                # nearest game in the stats provider by kickoff time: shows a spelling difference vs a missing game
+                best = None
+                for g in games:
+                    ts = _ts(g.get("start"))
+                    if ts is None:
+                        continue
+                    gap = abs(ts * 1000 - e["ms"]) / 60000
+                    if gap <= 120 and (best is None or gap < best[0]):
+                        best = (gap, g)
+                if best:
+                    g = best[1]
+                    report.setdefault("near", []).append(
+                        f"{e['home']} v {e['away']} <-> {g['home']['name']} v {g['away']['name']} ({best[0]:.0f} min apart)")
+                else:
+                    report.setdefault("near", []).append(
+                        f"{e['home']} v {e['away']} <-> nothing within 2 hours of its kickoff")
     if report is not None:
         report["matched"] = len(mapping)
         report["unmatched"] = unmatched
