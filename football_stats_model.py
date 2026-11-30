@@ -60,24 +60,53 @@ def _poisson_cdf(k, mu):
 # data
 # ------------------------------------------------------------------
 
-def load_histories(pairs, budget=40):
-    """pairs = [(sportybet_event, sportapi_fixture)]. Returns {team_id: history} for teams that loaded."""
-    jobs = {}
+def load_histories(pairs, budget=45):
+    """pairs = [(sportybet_event, sportapi_fixture)].
+    Returns (histories, problems): histories = {team_id: history} for teams that loaded;
+    problems = {"timeout": [team names still loading], "errors": ["Team: reason", ...]}.
+    Teams still loading keep loading in the background and are remembered, so asking again is faster."""
+    jobs, names = {}, {}
     for _, fx in pairs:
         jobs.setdefault(fx["home_id"], fx["league_id"])
         jobs.setdefault(fx["away_id"], fx["league_id"])
-    pool = ThreadPoolExecutor(max_workers=6)
+        names[fx["home_id"]] = fx.get("home_team") or str(fx["home_id"])
+        names[fx["away_id"]] = fx.get("away_team") or str(fx["away_id"])
+    pool = ThreadPoolExecutor(max_workers=8)
     futs = {pool.submit(sportapi.team_history, tid, lg, N_MATCHES): tid for tid, lg in jobs.items()}
     wait(list(futs), timeout=budget)
     pool.shutdown(wait=False, cancel_futures=True)
-    out = {}
+    out, problems = {}, {"timeout": [], "errors": []}
     for fu, tid in futs.items():
+        if not fu.done():
+            problems["timeout"].append(names[tid])
+            continue
         try:
-            if fu.done():
-                out[tid] = fu.result()
+            out[tid] = fu.result()
         except Exception as e:
+            problems["errors"].append(f"{names[tid]}: {type(e).__name__}: {str(e)[:90]}")
             print("FOOTBALL HISTORY ERROR:", tid, type(e).__name__, e, flush=True)
-    return out
+    return out, problems
+
+
+def usable_history(h):
+    return bool(h) and len(h.get("matches") or []) >= MIN_ROWS
+
+
+def explain(problems, loaded, asked):
+    """One short paragraph saying why match statistics are missing."""
+    bits = []
+    if problems["timeout"]:
+        bits.append(f"{len(problems['timeout'])} of {asked} teams were still loading (the stats server is slow). "
+                    f"Ask again in a minute: what finished is remembered, so it will be faster.")
+    if problems["errors"]:
+        errs = problems["errors"]
+        text = " ".join(errs).lower()
+        if "limit" in text:
+            bits.append("The stats API says its daily request limit is reached. It resets at 00:00 UTC.")
+        bits.append(f"{len(errs)} team(s) failed. First reasons: " + " | ".join(errs[:3]))
+    if not bits:
+        bits.append("The stats API returned no per-match statistics for these teams (it only has them for some leagues).")
+    return " ".join(bits)
 
 
 def _series(hist, key, which):
@@ -133,7 +162,7 @@ def note(proj, side, line, p, odds=None):
 # real SportyBet board -> candidates
 # ------------------------------------------------------------------
 
-def candidates_for_event(ev, h_hist, a_hist, markets, stats_wanted, relaxed=False):
+def candidates_for_event(ev, h_hist, a_hist, markets, stats_wanted, relaxed=False, diag=None):
     min_p = MIN_P - 0.05 if relaxed else MIN_P
     min_edge = -0.02 if relaxed else MIN_EDGE
     cache, out = {}, []
@@ -158,8 +187,15 @@ def candidates_for_event(ev, h_hist, a_hist, markets, stats_wanted, relaxed=Fals
         if k not in cache:
             cache[k] = projection(h_hist, a_hist, c["stat"], c["scope"])
         proj = cache[k]
+        d = diag.setdefault(c["stat"], {"lines": 0, "no_data": 0, "judged": 0, "passed": 0}) if diag is not None else None
+        if d is not None:
+            d["lines"] += 1
         if not proj:
+            if d is not None:
+                d["no_data"] += 1
             continue
+        if d is not None:
+            d["judged"] += 1
         for o, lab in zip(outs, labels):
             if o.get("isActive") in (False, 0) or not lab.startswith(("over", "under")):
                 continue
@@ -172,10 +208,12 @@ def candidates_for_event(ev, h_hist, a_hist, markets, stats_wanted, relaxed=Fals
             p = po if side == "over" else 1 - po
             if odds < MIN_ODDS or p < min_p or p - 1 / odds < min_edge:
                 continue
+            if d is not None:
+                d["passed"] += 1
             out.append({
                 "family": c["stat"], "p": p, "odds": odds, "ev": p * odds - 1,
                 "leg": {
-                    "home": ev["home"], "away": ev["away"], "sport": "football",
+                    "home": ev["home"], "away": ev["away"], "sport": "football", "model_p": round(p, 4),
                     "kickoff": _iso(ev["ms"]),
                     "ref": f'{ev["event_id"]}|{m.get("id")}|{spec}|{o.get("id")}',
                     "market": str(m.get("desc") or ""), "pick": str(o.get("desc") or ""),
@@ -199,3 +237,27 @@ def best_per_stat(cands):
         if c["family"] not in best or c["ev"] > best[c["family"]]["ev"]:
             best[c["family"]] = c
     return best
+
+
+def diag_text(diag, wanted):
+    """Per statistic: how many SportyBet lines were seen, how many had data behind them, how many passed."""
+    rows = []
+    for stat in wanted:
+        d = diag.get(stat)
+        lab = LABEL[stat]
+        if not d or d["lines"] == 0:
+            rows.append(f"- {lab}: SportyBet does not list a full-match {lab} total for these matches")
+        elif d["judged"] == 0:
+            rows.append(f"- {lab}: {d['lines']} SportyBet lines found, but the stats API has no usable {lab} "
+                        f"figures for these teams, so I cannot judge them")
+        elif d["passed"] == 0:
+            rows.append(f"- {lab}: {d['judged']} lines judged, none passed the checks")
+        else:
+            rows.append(f"- {lab}: {d['passed']} selections passed")
+    return "\n".join(rows)
+
+
+def classify_stat(leg):
+    """Which of the five statistics a finished leg belongs to (from its SportyBet market name)."""
+    c = classify("football", leg.get("market"), leg.get("home", ""), leg.get("away", ""), [])
+    return c["stat"]
