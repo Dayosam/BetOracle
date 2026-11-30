@@ -7,6 +7,15 @@ H = lambda: {"X-Api-Key": os.getenv("SPORTAPI_KEY", "")}
 H1, H6, D1, D7 = 1800, 21600, 86400, 604800  # cache lifetimes in seconds
 
 # ---------------------------------------------------------------------------
+# CACHE RULES
+# Fixtures list: only 5 minutes, so a thin or partial list can never get stuck.
+# Team stats (form, standings): 6 hours, so repeat requests cost 0 API calls.
+# ---------------------------------------------------------------------------
+FIXTURE_TTL = int(os.getenv("FIXTURE_TTL", "300"))
+STATS_TTL = int(os.getenv("STATS_TTL", "21600"))
+STATS_PREFIXES = ("/teams/slug/", "/standings/")
+
+# ---------------------------------------------------------------------------
 # BACKUP API: goal-api.com
 # Used automatically when SportAPI says "limit reached" (HTTP 429).
 # Needs the environment variable GOALAPI_KEY (Render -> Environment).
@@ -26,6 +35,10 @@ except Exception:
 
 
 class _Limit(Exception):
+    pass
+
+
+class _Miss(Exception):
     pass
 
 
@@ -171,26 +184,48 @@ def _goal_get(path):
 
 # ---------------------------------------------------------------------------
 # MAIN GET (SportAPI first, goal-api backup)
+# Each provider has its OWN cache key, so the backup's smaller fixtures list
+# can never overwrite or replace SportAPI's list (and the other way round).
 # ---------------------------------------------------------------------------
+def _effective_ttl(path, ttl):
+    if path.startswith("/fixtures/date/"):
+        return FIXTURE_TTL
+    if path.startswith(STATS_PREFIXES):
+        return max(ttl, STATS_TTL)
+    return ttl
+
+
 def get(path, ttl):
-    def call():
-        use_primary = _LIMIT["day"] != _utc_day() and os.getenv("FORCE_BACKUP") != "1"
+    ttl = _effective_ttl(path, ttl)
 
-        if use_primary:
-            try:
-                count_call()
-                r = httpx.get(BASE + path, headers=H(), timeout=20)
-                if r.status_code == 429:
-                    raise _Limit()
-                r.raise_for_status()
-                return r.json()
-            except _Limit:
-                _LIMIT["day"] = _utc_day()
-                print("SPORTAPI LIMIT REACHED: switching to goal-api backup", flush=True)
+    def primary():
+        count_call()
+        r = httpx.get(BASE + path, headers=H(), timeout=20)
+        if r.status_code == 429:
+            raise _Limit()
+        r.raise_for_status()
+        return r.json()
 
-        print("BACKUP API:", path, flush=True)
-        return _goal_get(path)
-    return cached("sportapi:" + path, ttl, call)
+    use_primary = _LIMIT["day"] != _utc_day() and os.getenv("FORCE_BACKUP") != "1"
+
+    if use_primary:
+        try:
+            return cached("sportapi:" + path, ttl, primary)
+        except _Limit:
+            _LIMIT["day"] = _utc_day()
+            print("SPORTAPI LIMIT REACHED: switching to goal-api backup", flush=True)
+
+    # In backup mode, team stats already saved from SportAPI are still reused (free).
+    if not path.startswith("/fixtures/"):
+        def miss():
+            raise _Miss()
+        try:
+            return cached("sportapi:" + path, ttl, miss)
+        except _Miss:
+            pass
+
+    print("BACKUP API:", path, flush=True)
+    return cached("goalapi:" + path, ttl, lambda: _goal_get(path))
 
 
 # ---------------------------------------------------------------------------
