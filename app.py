@@ -1225,6 +1225,7 @@ def book_legs(legs, s):
         "code": r["code"],
         "games": len(legs),
         "odds": round(r.get("total_odds") or prod(legs), 2),
+        "platform": "sportybet",
     }
     s["codes"].append(item)
     return item
@@ -1874,11 +1875,20 @@ def describe(out):
     return "\n".join(lines)
 
 
-def do_read(code, s):
+def do_read(code, s, platform=None):
+    """Read a booking code and list its games. `platform` is the bookmaker key when we know it
+    (the user named it, or BetOracle made that code), which also fixes the SportyBet / MSport mix-up."""
+
     try:
-        out = router.read_for_chat(code, None)
+        out = router.read_for_chat(code, platform)
     except Exception as e:
         return f"I could not read code {code}: {type(e).__name__}: {e}"
+
+    if out.get("needs_confirmation"):
+        return out["message"].replace(
+            "Ask the user which bookmaker it is from.",
+            f'Tell me which one, e.g. "read {code} on msport".'
+        )
 
     legs = out.pop("legs_list", None)
 
@@ -1927,7 +1937,9 @@ def do_convert(code, target, s):
     label = bookmakers.BOOKMAKERS.get(target, {}).get("label", target)
 
     if new:
-        s["codes"].append(new if isinstance(new, dict) else {"code": new, "games": len(s["ticket"]), "odds": prod(s["ticket"])})
+        # remember which bookmaker this new code belongs to, so pasting it later reads it correctly
+        base = new if isinstance(new, dict) else {"code": new, "games": len(s["ticket"]), "odds": prod(s["ticket"])}
+        s["codes"].append({**base, "platform": target})
         shown = new.get("code") if isinstance(new, dict) else new
         # success: only the bookmaker logo + code + copy button (the page draws the card)
         reply = f"[[code:{shown}|{target}]]"
@@ -2043,7 +2055,16 @@ def handle(msg, s):
 
     # 1. a booking code was pasted
     if code and (conv or bk or readw or norm(text) == norm(code)):
-        return do_convert(code, bk, s) if bk else do_read(code, s)
+        # "read B2R6F7Q on msport": the user names the bookmaker the code is FROM
+        if bk and not conv and re.search(r"\b(read|load|open|view|show)\b", t):
+            return do_read(code, s, bk)
+
+        if bk:
+            return do_convert(code, bk, s)
+
+        # a code BetOracle made earlier: we know which bookmaker it belongs to
+        known = next((c.get("platform") for c in reversed(s["codes"]) if c.get("code") == code), None)
+        return do_read(code, s, known)
 
     # 2. "convert this to Bet9ja" with no code: use the last code
     if bk and conv:
@@ -2274,12 +2295,15 @@ app.mount(
 
 # =========================================================
 # ADDED: market capture link (/api/capture?sport=...&key=ADMIN_KEY)
-# Kept at the very end so the new route is placed before the website files.
+# ADDED: accounts (/api/auth/...: sign up, sign in, forgot / reset password), see auth.py
+# Kept at the very end so the new routes are placed before the website files.
 # =========================================================
 
 import capture_markets
+import auth
 _n = len(app.router.routes)
 app.include_router(capture_markets.router)
+app.include_router(auth.router)
 _new = app.router.routes[_n:]
 del app.router.routes[_n:]
 app.router.routes[0:0] = _new
