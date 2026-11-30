@@ -480,6 +480,9 @@ def predict_basketball(t, s, evs, when, count, target, g):
                          f"earlier ticket in this chat. Say \"reset matches\" to use them again.")
         if report.get("unmatched"):
             lines.append("Not found in the stats provider, e.g.: " + "; ".join(report["unmatched"][:4]))
+            if report.get("near"):
+                lines.append("Closest game the stats provider has at that time (a spelling difference or a missing game?): "
+                             + "; ".join(report["near"][:3]))
         if report.get("short"):
             lines.append("Too few finished games, e.g.: " + "; ".join(report["short"][:3]))
         if report.get("slow"):
