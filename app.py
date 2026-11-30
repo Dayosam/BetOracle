@@ -1333,7 +1333,60 @@ def enough(cands, count, target):
     if not by_event:
         return False
 
-    return math.prod(by_event.values()) >= target
+    # a target needs a bigger pool than the target itself, so a combination can land exactly on it
+    return math.prod(by_event.values()) >= target * 3
+
+
+def pick_subset(legs, target, tols=(0.05, 0.10, 0.20, 0.35)):
+    """Choose legs (one per match) so the ticket lands on the target odds.
+    It tries target up to +5% first and only widens if nothing fits. Among the tickets that fit,
+    the one with the best combined stats score wins, so fewer and stronger legs are preferred.
+    Returns (chosen_legs, odds, tolerance_used). tolerance_used is None when the target could not be
+    reached; the closest ticket is returned instead."""
+
+    step = 0.002
+    max_idx = int(math.log(target * (1 + tols[-1])) / step) + 2
+    states = {0: (0.0, [])}
+
+    for leg in legs:
+        w = math.log(max(min(leg.get("_p", 0.6), 0.99), 0.05))
+        add = round(math.log(leg["odds"]) / step)
+        new = dict(states)
+
+        for idx, (sc, ch) in states.items():
+            j = idx + add
+            if j > max_idx:
+                continue
+            val = sc + w
+            if j not in new or val > new[j][0]:
+                new[j] = (val, ch + [leg])
+
+        states = new
+
+    for tol in tols:
+        best = None
+        for sc, ch in states.values():
+            if not ch:
+                continue
+            o = math.prod(x["odds"] for x in ch)
+            if target <= o <= target * (1 + tol) and (best is None or sc > best[0]):
+                best = (sc, ch, o)
+        if best:
+            return best[1], round(best[2], 2), tol
+
+    best = None
+    for sc, ch in states.values():
+        if not ch:
+            continue
+        o = math.prod(x["odds"] for x in ch)
+        gap = abs(math.log(o / target))
+        if best is None or gap < best[0] or (gap == best[0] and sc > best[1]):
+            best = (gap, sc, ch, o)
+
+    if best:
+        return best[2], round(best[3], 2), None
+
+    return [], 0, None
 
 
 def display_fixture(ev):
@@ -1460,9 +1513,14 @@ def build_ticket(t, s):
     legs, skipped, used = [], [], set()
     state = {"gg": 0, "fb": (count or 8) + 3, "up": (count or 8) + 8}
 
+    # "I want 2 odds": collect a pool of good legs first, then choose the combination that hits the number
+    target_mode = bool(target and not count)
+
     def done():
         if count and len(legs) >= count:
             return True
+        if target_mode:
+            return bool(legs) and (prod(legs) >= target * 3 or len(legs) >= 30)
         if target and legs and prod(legs) >= target:
             return True
         return False
@@ -1511,6 +1569,7 @@ def build_ticket(t, s):
             return False
 
         leg["relaxed"] = relaxed
+        leg["_p"] = min(max(c["score"], 0.05), 0.99)
         legs.append(leg)
         used.add(eid)
 
@@ -1553,10 +1612,40 @@ def build_ticket(t, s):
 
     fill(cands, loose)
 
-    # not enough? use the SAME loaded form data with a relaxed check (no extra API calls)
     relaxed_n = 0
+    hit = None
 
-    if not done() and not loose:
+    if target_mode:
+        chosen, odds_, tol = pick_subset(legs, target)
+
+        # target not reached with the strict picks? add relaxed picks from the SAME loaded data and try again
+        if tol is None and not loose:
+            extra = []
+
+            for ev, h, a in checked_pairs:
+                if ev["event_id"] in used:
+                    continue
+
+                if market == "auto":
+                    extra.extend(evaluate_all(display_fixture(ev), h, a, market, ev, True))
+                else:
+                    c = evaluate(display_fixture(ev), h, a, market, ev, True)
+                    if c:
+                        extra.append(c)
+
+            extra.sort(key=lambda c: -c["margin"])
+            fill(extra, True)
+            chosen, odds_, tol = pick_subset(legs, target)
+
+        legs[:] = chosen
+        relaxed_n = sum(1 for x in legs if x.get("relaxed"))
+        hit = (odds_, tol)
+
+        for x in legs:
+            x.pop("_p", None)
+
+    # not enough? use the SAME loaded form data with a relaxed check (no extra API calls)
+    elif not done() and not loose:
         extra = []
 
         for ev, h, a in checked_pairs:
@@ -1610,6 +1699,18 @@ def build_ticket(t, s):
         )
 
     notes = []
+
+    for x in legs:
+        x.pop("_p", None)
+
+    if hit:
+        if hit[1] is not None:
+            notes.append(f"Built to your target: {total} odds for {target:g}.")
+        else:
+            notes.append(
+                f"I could only reach {total} odds, not {target:g}: not enough picks passed the checks. "
+                f"I do not lower the standard to hit a number."
+            )
 
     if relaxed_n:
         notes.append(
