@@ -630,7 +630,11 @@ def predict_basketball(t, s, evs, when, count, target, g):
     head = f"🎟 **Basketball stats picks: {len(legs)} leg{'s' if len(legs) != 1 else ''}, {total} odds**"
     try:
         item = g["book_legs"](legs, s)
-        code_line = f"📋 Code: [[code:{item['code']}]] — {item['games']} games, {item['odds']} odds."
+        # booked: SportyBet logo + code + copy button (the page draws the card), then the picks with their
+        # stats note. No funnel text, target note or "chance all legs win" talk before the picks.
+        return (f"📋 Code: [[code:{item['code']}|sportybet]] — {item['games']} games, {item['odds']} odds.\n\n"
+                + "📊 **Picks**\n" + g["format_legs"](
+                    [{**x, "kickoff_short": g["kick_short"]({"kickoff_utc": x["kickoff"]})} for x in legs]))
     except Exception as ex:
         code_line = f"Ticket built, but SportyBet booking failed: {type(ex).__name__}: {ex}\nTotal odds {total}"
 
