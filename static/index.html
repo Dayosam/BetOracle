@@ -107,7 +107,7 @@ dn.onclick=()=>{log.scrollTo({top:log.scrollHeight,behavior:'smooth'})};
 /* ---------- chat text: **bold** and "> quote" lines (escaped first, so it is safe) ---------- */
 function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
 function fmt(t){
- const b=s=>s.replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/\[\[code:([A-Za-z0-9_-]+)(?:\|([A-Za-z0-9_-]+))?\]\]/g,(m,c,k)=>'<span class="cd">'+(k?'<img class="bkl" src="logos/'+k+'.png" alt="" onerror="this.remove()">':'')+'<b>'+c+'</b><button type="button" class="cp" data-c="'+c+'" aria-label="Copy code">'+COPY_SVG+'</button></span>');
+ const b=s=>s.replace(/\*\*(.+?)\*\*/g,'<b>$1</b>').replace(/\[\[code:([A-Za-z0-9_-]+)(?:\|([A-Za-z0-9_-]+))?\]\]/g,(m,c,k)=>'<span class="cd">'+(k?'<img class="bkl" src="logos/'+k+'.jpg" alt="" onerror="this.remove()">':'')+'<b>'+c+'</b><button type="button" class="cp" data-c="'+c+'" aria-label="Copy code">'+COPY_SVG+'</button></span>');
  let out='';
  String(t).split('\n').forEach((line,i,all)=>{
   const nl=i<all.length-1?'\n':'';
