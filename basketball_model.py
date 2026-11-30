@@ -390,7 +390,7 @@ def candidates_for_event(ev, proj, markets, relaxed=False):
                 "leg": {
                     "home": ev["home"], "away": ev["away"],
                     "kickoff": datetime.fromtimestamp(ev["ms"] / 1000, timezone.utc).isoformat(),
-                    "sport": "basketball",
+                    "sport": "basketball", "model_p": round(p, 4),
                     "ref": f'{ev["event_id"]}|{m.get("id")}|{spec}|{o.get("id")}',
                     "market": str(m.get("desc") or ""), "pick": str(o.get("desc") or ""),
                     "show": f'{m.get("desc")}: {o.get("desc")}', "odds": odds, "reason": why,
