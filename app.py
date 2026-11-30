@@ -1691,7 +1691,7 @@ def build_ticket(t, s):
 
     try:
         item = book_legs(legs, s)
-        code_line = f"📋 Code: [[code:{item['code']}]] — {item['games']} games, {item['odds']} odds."
+        code_line = f"📋 Code: [[code:{item['code']}|sportybet]] — {item['games']} games, {item['odds']} odds."
     except Exception as e:
         code_line = (
             f"Ticket built, but SportyBet booking failed: {type(e).__name__}: {e}\n"
@@ -1886,14 +1886,21 @@ def do_read(code, s):
         s["ticket"][:] = legs
         s["slips"] = []
 
-    reply = f"Loaded code {code}."
+        # which bookmaker the code belongs to (for the logo)
+        pkey = None
+        try:
+            pkey = bookmakers.canon(out.get("platform"))
+        except Exception:
+            pkey = None
+        pkey = pkey or norm(out.get("platform") or "")
 
-    if legs:
-        reply += f" {len(legs)} games, total odds {prod(legs)}.\n\n"
-        reply += "\n".join(
+        # logo + code + copy button, then the games inside the code
+        return f"[[code:{code}|{pkey}]]\n\n" + "\n".join(
             f"{i}. {x['home']} vs {x['away']}: {x['market']} {x['pick']} @ {x['odds']}"
             for i, x in enumerate(legs, 1)
         )
+
+    reply = f"Loaded code {code}."
 
     extra = describe(out)
 
@@ -1925,6 +1932,10 @@ def do_convert(code, target, s):
         # success: only the bookmaker logo + code + copy button (the page draws the card)
         return f"[[code:{shown}|{target}]]"
 
+    if out.get("note"):
+        # e.g. a SportyBet code sent to "convert to SportyBet": only the note
+        return f"NOTE: {out['note']}"
+
     reply = f"I could not create a {label} code."
 
     extra = describe(out)
@@ -1948,7 +1959,7 @@ def do_book(s):
 
     s["fresh"] = True
 
-    return f"📋 Code: [[code:{item['code']}]] — {item['games']} games, {item['odds']} odds."
+    return f"📋 Code: [[code:{item['code']}|sportybet]] — {item['games']} games, {item['odds']} odds."
 
 
 def do_remove(t, s):
