@@ -120,6 +120,7 @@ body.app #app{display:flex}
 .cc .cpy{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:14px;font-weight:600;color:var(--mute)}
 .cc .cpy svg{width:18px;height:18px}
 .cc.done{background:var(--okbg)}.cc.done .cpy{color:var(--win)}
+.t .cmeta{margin-top:10px;font:800 21px/1.25 var(--f);letter-spacing:-.01em;color:var(--ink)}
 .slow{color:var(--mute);font-size:14px}
 .t strong{font-weight:700}
 .t .cd{display:inline-flex;margin:4px 6px 4px 0;border:0;cursor:pointer;color:var(--ink);transition:background .2s}
@@ -525,7 +526,7 @@ function render(text){
    buf=[];quote=[]};
   for(const ln of block.split('\n')){
    const m=ln.match(CODELINE);
-   if(m){flush();out+=codeCard(m[1],m[2]);const rest=(m[3]||'').replace(/^[\s—–-]+/,'').trim();if(rest)out+='<div class="note">'+inline(rest)+'</div>';continue}
+   if(m){flush();out+=codeCard(m[1],m[2]);const rest=(m[3]||'').replace(/^[\s—–-]+/,'').trim();if(rest)out+='<div class="cmeta">'+inline(rest.replace(/\.$/,''))+'</div>';continue}
    if(/^\s*>/.test(ln)){if(buf.length){out+='<p>'+buf.join('<br>')+'</p>';buf=[]}quote.push(inline(ln.replace(/^\s*>\s?/,'')));continue}
    if(quote.length){out+='<blockquote>'+quote.join(' ')+'</blockquote>';quote=[]}
    buf.push(inline(ln))}
