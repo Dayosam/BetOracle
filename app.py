@@ -1930,7 +1930,13 @@ def do_convert(code, target, s):
         s["codes"].append(new if isinstance(new, dict) else {"code": new, "games": len(s["ticket"]), "odds": prod(s["ticket"])})
         shown = new.get("code") if isinstance(new, dict) else new
         # success: only the bookmaker logo + code + copy button (the page draws the card)
-        return f"[[code:{shown}|{target}]]"
+        reply = f"[[code:{shown}|{target}]]"
+
+        # matches the target bookmaker does not offer were skipped: say which
+        for m in out.get("skipped_unavailable") or []:
+            reply += f"\nNOTE: {m} isn't available on {label}, so it was skipped."
+
+        return reply
 
     if out.get("note"):
         # e.g. a SportyBet code sent to "convert to SportyBet": only the note
