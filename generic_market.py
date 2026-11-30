@@ -432,6 +432,62 @@ def build(t, s, sp, g):
     return out
 
 
+def _thin(cands, k=10):
+    """At most k options per match, spread across the odds so the search has room to hit a target."""
+    cands = sorted(cands, key=lambda c: c["odds"])
+    if len(cands) <= k:
+        return cands
+    step = (len(cands) - 1) / (k - 1)
+    return [cands[round(i * step)] for i in range(k)]
+
+
+def pick_for_target(pool, target, tols=(0.08, 0.15, 0.30)):
+    """pool = one list of candidate picks per match (each has odds and model chance p).
+    Chooses at most one pick per match so the ticket lands on the target odds (target up to +8%, widening
+    to +15% and +30% only if needed), and among the tickets that do, the one most likely to win.
+    Returns (candidates, odds, tolerance_used). If the target cannot be reached it returns the closest ticket."""
+    import math
+    step = 0.004
+    max_idx = int(math.log(target * (1 + tols[-1])) / step) + 2
+    states = {0: (0.0, [])}
+    for opts in pool:
+        new = dict(states)
+        for idx, (sc, ch) in states.items():
+            for c in opts:
+                j = idx + round(math.log(c["odds"]) / step)
+                if j > max_idx:
+                    continue
+                val = sc + math.log(c["p"])
+                if j not in new or val > new[j][0]:
+                    new[j] = (val, ch + [c])
+        states = new
+    for tol in tols:
+        best = None
+        for sc, ch in states.values():
+            if not ch:
+                continue
+            o = math.prod(c["odds"] for c in ch)
+            if target <= o <= target * (1 + tol) and (best is None or sc > best[0]):
+                best = (sc, ch, o)
+        if best:
+            return best[1], best[2], tol
+    best = None
+    for sc, ch in states.values():
+        if ch:
+            o = math.prod(c["odds"] for c in ch)
+            gap = abs(math.log(o / target))
+            if best is None or gap < best[0] or (gap == best[0] and sc > best[1]):
+                best = (gap, sc, ch, o)
+    return (best[2], best[3], None) if best else ([], 0.0, None)
+
+
+def target_note(target, odds, tol):
+    if tol is None:
+        return (f"I could only reach {odds:.2f} odds, not {target:g}: not enough picks passed the checks. "
+                f"I do not lower the standard to hit a number.")
+    return f"Built to your target: {odds:.2f} odds for {target:g}."
+
+
 def combined_note(legs):
     """Chance that EVERY leg wins, from the model chances (legs treated as independent). Honest about long accumulators."""
     ps = [l.get("model_p") for l in legs]
@@ -510,7 +566,9 @@ def predict_basketball(t, s, evs, when, count, target, g):
         return "\n".join(lines)
 
     if not proj:
-        return (f"No basketball match for {when} could be judged, and I do not guess without data.\n" + funnel())
+        hint = ("\nThe games still to come in this window are not in my stats provider. Try tomorrow's games, "
+                "or ask again when more games are listed." if not report.get("matched") else "")
+        return (f"No basketball match for {when} could be judged, and I do not guess without data.\n" + funnel() + hint)
     evs2 = [e for e in evs if e["event_id"] in proj][:16]
 
     pool = ThreadPoolExecutor(max_workers=4)
@@ -519,10 +577,14 @@ def predict_basketball(t, s, evs, when, count, target, g):
     pool.shutdown(wait=False, cancel_futures=True)
 
     by_family = {"total": [], "winner": [], "handicap": []}
+    pool = []
     for fu, e in futs.items():
         if not fu.done() or fu.exception():
             continue
-        for fam, c in bm.best_per_family(bm.candidates_for_event(e, proj[e["event_id"]], fu.result(), relaxed)).items():
+        cands = bm.candidates_for_event(e, proj[e["event_id"]], fu.result(), relaxed)
+        if cands:
+            pool.append(_thin(cands))
+        for fam, c in bm.best_per_family(cands).items():
             by_family[fam].append((e, c))
     for fam in by_family:
         by_family[fam].sort(key=lambda x: -x[1]["p"])
@@ -533,25 +595,31 @@ def predict_basketball(t, s, evs, when, count, target, g):
                 f"{bm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
                 f"Add \"risky\" to loosen it a little.\n" + funnel())
 
-    legs, used = [], set()
+    legs, used, hit = [], set(), None
 
-    def done():
-        return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
+    if target and not count:
+        chosen, odds_, tol = pick_for_target(pool, target)
+        legs = [c["leg"] for c in chosen]
+        used = {l["ref"].split("|", 1)[0] for l in legs}
+        hit = (odds_, tol)
+    else:
+        def done():
+            return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
 
-    progress = True
-    while progress and not done():
-        progress = False
-        for fam in ("total", "winner", "handicap"):
-            if done():
-                break
-            while by_family[fam]:
-                e, c = by_family[fam].pop(0)
-                if e["event_id"] in used:
-                    continue
-                legs.append(c["leg"])
-                used.add(e["event_id"])
-                progress = True
-                break
+        progress = True
+        while progress and not done():
+            progress = False
+            for fam in ("total", "winner", "handicap"):
+                if done():
+                    break
+                while by_family[fam]:
+                    e, c = by_family[fam].pop(0)
+                    if e["event_id"] in used:
+                        continue
+                    legs.append(c["leg"])
+                    used.add(e["event_id"])
+                    progress = True
+                    break
 
     s["ticket"][:] = legs
     s["slips"] = []
@@ -568,7 +636,9 @@ def predict_basketball(t, s, evs, when, count, target, g):
 
     notes = [funnel(), "All picks include overtime, and each one has the model chance and confidence in its note.", combined_note(legs)]
     notes = [n for n in notes if n]
-    if target and total < target * 0.9:
+    if hit:
+        notes.insert(0, target_note(target, hit[0], hit[1]))
+    elif target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
     if count and len(legs) < count:
@@ -652,12 +722,15 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
     pool.shutdown(wait=False, cancel_futures=True)
 
     by_stat = {k: [] for k in wanted_stats}
-    diag = {}
+    diag, pool = {}, []
     for fu, (e, fx) in futs.items():
         if not fu.done() or fu.exception():
             continue
-        best = fsm.best_per_stat(fsm.candidates_for_event(e, hist[fx["home_id"]], hist[fx["away_id"]],
-                                                           fu.result(), set(wanted_stats), relaxed, diag))
+        cands = fsm.candidates_for_event(e, hist[fx["home_id"]], hist[fx["away_id"]],
+                                         fu.result(), set(wanted_stats), relaxed, diag)
+        if cands:
+            pool.append(_thin(cands))
+        best = fsm.best_per_stat(cands)
         for stat, c in best.items():
             by_stat[stat].append((e, c))
     for k in by_stat:
@@ -671,25 +744,31 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
 
     if not count and not target:
         count = 5
-    legs, used = [], set()
+    legs, used, hit = [], set(), None
 
-    def done():
-        return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
+    if target and not count:
+        chosen, odds_, tol = pick_for_target(pool, target)
+        legs = [c["leg"] for c in chosen]
+        used = {l["ref"].split("|", 1)[0] for l in legs}
+        hit = (odds_, tol)
+    else:
+        def done():
+            return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
 
-    progress = True
-    while progress and not done():
-        progress = False
-        for stat in wanted_stats:
-            if done():
-                break
-            while by_stat[stat]:
-                e, c = by_stat[stat].pop(0)
-                if e["event_id"] in used:
-                    continue
-                legs.append(c["leg"])
-                used.add(e["event_id"])
-                progress = True
-                break
+        progress = True
+        while progress and not done():
+            progress = False
+            for stat in wanted_stats:
+                if done():
+                    break
+                while by_stat[stat]:
+                    e, c = by_stat[stat].pop(0)
+                    if e["event_id"] in used:
+                        continue
+                    legs.append(c["leg"])
+                    used.add(e["event_id"])
+                    progress = True
+                    break
 
     s["ticket"][:] = legs
     s["slips"] = []
@@ -711,13 +790,15 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
     if s.get("_excluded_n"):
         notes.append(f"{s['_excluded_n']} matches were left out because I already put them in an earlier ticket "
                      f"in this chat. Say \"reset matches\" to use them again.")
+    if hit:
+        notes.insert(0, target_note(target, hit[0], hit[1]))
     missing = [x for x in wanted_stats if not any(l["market"] and fsm.classify_stat(l) == x for l in legs)]
     if missing and len(wanted_stats) > 1:
         notes.append("Nothing passed for some of what you asked:\n" + fsm.diag_text(
             {k: v for k, v in diag.items() if k in missing}, missing))
     if unsupported:
         notes.append("No statistics exist in my data for: " + ", ".join(unsupported) + " (left out).")
-    if target and total < target * 0.9:
+    if not hit and target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
     if count and len(legs) < count:
