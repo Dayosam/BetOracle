@@ -1922,9 +1922,10 @@ def do_convert(code, target, s):
     if new:
         s["codes"].append(new if isinstance(new, dict) else {"code": new, "games": len(s["ticket"]), "odds": prod(s["ticket"])})
         shown = new.get("code") if isinstance(new, dict) else new
-        reply = f"🎟 {label} CODE: [[code:{shown}]]"
-    else:
-        reply = f"I could not create a {label} code."
+        # success: only the bookmaker logo + code + copy button (the page draws the card)
+        return f"[[code:{shown}|{target}]]"
+
+    reply = f"I could not create a {label} code."
 
     extra = describe(out)
 
