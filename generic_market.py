@@ -255,7 +255,7 @@ def _fmt_lines(lines, n=8):
 # the request
 # ------------------------------------------------------------------
 
-def build(t, s, sp, g, num=None):
+def build(t, s, sp, g):
     t0 = time.time()
     sport = sp["sport"]
     label = describe(sp)
@@ -264,20 +264,12 @@ def build(t, s, sp, g, num=None):
         return f"Which {sp['period']}? For example: \"{sport} 1st {sp['period']} total over 40.5\"."
 
     d_from, d_to, when = g["parse_dates"](t)
-    if num is not None:
-        count, target = num
-    else:
-        count, target = g["parse_numbers"](t)
-    board_mode = sp["side"] is None or sp["line"] is None
-    list_mode = board_mode and sport != "football" and not sp["stat_explicit"]
+    count, target = g["parse_numbers"](t)
     if count is None and target is None:
-        if sport == "basketball" and list_mode:
-            s["pending_bb"] = t
-            return ("How many odds do you want for your basketball ticket?\n\n"
-                    "Reply with a number, for example: 5, 10 or 20. "
-                    "(Or say \"5 legs\" if you want a number of games instead.)")
         count = 5
     count = min(count, 15) if count else None
+    board_mode = sp["side"] is None or sp["line"] is None
+    list_mode = board_mode and sport != "football" and not sp["stat_explicit"]
 
     ex = ThreadPoolExecutor(max_workers=1)
     fu = ex.submit(sportybet._events, sport)
@@ -463,31 +455,11 @@ def annotate_basketball(legs, evs, sp):
     return kept, dropped
 
 
-def _best_subset(cands, target):
-    """cands: list of (event, candidate), one per match. Returns the group whose total odds land closest
-    to the target. Gaps within 1% count as equal, and then the group with the higher average model chance wins."""
-    n = len(cands)
-    odds = [c["odds"] for _, c in cands]
-    ps = [c["p"] for _, c in cands]
-    best_mask, best_key = 0, None
-    for mask in range(1, 1 << n):
-        prod, psum, k = 1.0, 0.0, 0
-        for i in range(n):
-            if (mask >> i) & 1:
-                prod *= odds[i]
-                psum += ps[i]
-                k += 1
-        key = (round(abs(prod - target) / target, 2), -psum / k)
-        if best_key is None or key < best_key:
-            best_mask, best_key = mask, key
-    return [cands[i] for i in range(n) if (best_mask >> i) & 1]
-
-
 def predict_basketball(t, s, evs, when, count, target, g):
     """Different stats-based picks (totals, winner, handicap, all incl. overtime) from real SportyBet boards."""
     import basketball_model as bm
     relaxed = bool(re.search(r"\b(risky|risk|loose)\b", t))
-    evs = evs[:150]
+    evs = evs[:24]
     report = {}
     proj = bm.project_events(evs, report=report)
 
@@ -535,45 +507,32 @@ def predict_basketball(t, s, evs, when, count, target, g):
             by_family[fam].append((e, c))
     for fam in by_family:
         by_family[fam].sort(key=lambda x: -x[1]["p"])
-    passed = {fam: len(by_family[fam]) for fam in by_family}
 
     if not any(by_family.values()):
         return (f"{len(proj)} basketball matches had enough stats data, but no selection passed: "
-                f"I need a model chance of at least {bm.MIN_P:.0%}, odds between {bm.MIN_ODDS:.2f} and {bm.MAX_ODDS:.2f}, and a "
+                f"I need a model chance of at least {bm.MIN_P:.0%}, odds of at least {bm.MIN_ODDS:.2f}, and a "
                 f"{bm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
                 f"Add \"risky\" to loosen it a little.\n" + funnel())
 
     legs, used = [], set()
 
-    if target:
-        # one candidate per match: a points total if one passed, else the winner, else the handicap.
-        # (picking the highest chance instead would always favour winner and handicap, whose chances run higher)
-        per_match = {}
-        for fam in ("handicap", "winner", "total"):
-            for e, c in by_family[fam]:
-                per_match[e["event_id"]] = (e, c)
-        pool_ = sorted(per_match.values(), key=lambda x: -x[1]["p"])[:16]
-        chosen = _best_subset(pool_, target)
-        legs = [c["leg"] for _, c in chosen]
-        used = {e["event_id"] for e, _ in chosen}
-    else:
-        def done():
-            return bool(count and len(legs) >= count)
+    def done():
+        return bool((count and len(legs) >= count) or (target and legs and g["prod"](legs) >= target))
 
-        progress = True
-        while progress and not done():
-            progress = False
-            for fam in ("total", "winner", "handicap"):
-                if done():
-                    break
-                while by_family[fam]:
-                    e, c = by_family[fam].pop(0)
-                    if e["event_id"] in used:
-                        continue
-                    legs.append(c["leg"])
-                    used.add(e["event_id"])
-                    progress = True
-                    break
+    progress = True
+    while progress and not done():
+        progress = False
+        for fam in ("total", "winner", "handicap"):
+            if done():
+                break
+            while by_family[fam]:
+                e, c = by_family[fam].pop(0)
+                if e["event_id"] in used:
+                    continue
+                legs.append(c["leg"])
+                used.add(e["event_id"])
+                progress = True
+                break
 
     s["ticket"][:] = legs
     s["slips"] = []
@@ -588,15 +547,11 @@ def predict_basketball(t, s, evs, when, count, target, g):
     except Exception as ex:
         code_line = f"Ticket built, but SportyBet booking failed: {type(ex).__name__}: {ex}\nTotal odds {total}"
 
-    notes = [funnel(), f"Passed the checks: {passed['total']} points totals, {passed['winner']} winners, "
-                       f"{passed['handicap']} handicaps (one best of each type per match).",
-             "All picks include overtime, and each one has the model chance and confidence in its note."]
+    notes = [funnel(), "All picks include overtime, and each one has the model chance and confidence in its note."]
     if target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
-    elif target and total > target * 1.1:
-        notes.append(f"{total} odds is the closest I could get to {target:g} with the picks that passed the checks.")
-    if count and not target and len(legs) < count:
+    if count and len(legs) < count:
         notes.append(f"You asked for {count} legs; only {len(legs)} passed.")
 
     return "\n\n".join([head, code_line, "\n".join(notes), "📊 **Picks**\n" + g["format_legs"](
@@ -806,14 +761,6 @@ def _stats_keys_report():
 def try_handle(msg, s, g):
     text = (msg or "").strip()
     t = text.lower()
-    pend = s.pop("pending_bb", None)
-    if pend and t:
-        m = re.fullmatch(r"\s*(\d+(?:[.,]\d+)?)\s*(odds?|legs?|games?|picks?|selections?)?\s*", t)
-        if m:
-            n = float(m.group(1).replace(",", "."))
-            unit = m.group(2) or "odds"
-            num = (int(n), None) if unit.startswith(("leg", "game", "pick", "selection")) else (None, n)
-            return build(pend, s, parse_generic(pend), g, num=num)
     if not t or g["detect_code"](text):
         return None
     if re.search(r"\b(convert|remove|delete|drop|receipt|reset|forget|clear|start over)\b", t):
