@@ -47,19 +47,19 @@ from cache import count_call
 
 load_dotenv()
 
-MAX_ANALYSE = int(os.getenv("MAX_ANALYSE", "48"))        # most matches whose form is checked per request
-BATCH = int(os.getenv("BATCH", "12"))                     # matches checked per round (it stops once it has enough)
-TOTAL_BUDGET = float(os.getenv("TOTAL_BUDGET", "80"))    # seconds for the whole request
-FORM_BUDGET = float(os.getenv("FORM_BUDGET", "30"))      # seconds allowed for loading team stats
+MAX_ANALYSE = int(os.getenv("MAX_ANALYSE", "48"))  # most matches whose form is checked per request
+BATCH = int(os.getenv("BATCH", "12"))  # matches checked per round (it stops once it has enough)
+TOTAL_BUDGET = float(os.getenv("TOTAL_BUDGET", "80"))  # seconds for the whole request
+FORM_BUDGET = float(os.getenv("FORM_BUDGET", "30"))  # seconds allowed for loading team stats
 EVENTS_BUDGET = float(os.getenv("EVENTS_BUDGET", "50"))  # seconds allowed for SportyBet's match list
 MARKET_BUDGET = float(os.getenv("MARKET_BUDGET", "20"))  # seconds allowed for extra SportyBet lookups
-GG_MAX_SHARE = float(os.getenv("GG_MAX_SHARE", "0.25"))   # GG may be at most this share of a mixed ticket (min 1)
-MIN_ODDS = float(os.getenv("MIN_ODDS", "1.20"))          # no pick with odds below this is ever used
-UP_MIN_ODDS = float(os.getenv("UP_MIN_ODDS", str(MIN_ODDS)))    # 1UP / 2UP odds below this are not used
-FORM_N = 10                                              # last N finished matches per team
-MIN_FORM = 6                                             # need at least this many matches of data
+GG_MAX_SHARE = float(os.getenv("GG_MAX_SHARE", "0.25"))  # GG may be at most this share of a mixed ticket (min 1)
+MIN_ODDS = float(os.getenv("MIN_ODDS", "1.20"))  # no pick with odds below this is ever used
+UP_MIN_ODDS = float(os.getenv("UP_MIN_ODDS", str(MIN_ODDS)))  # 1UP / 2UP odds below this are not used
+FORM_N = 10  # last N finished matches per team
+MIN_FORM = 6  # need at least this many matches of data
 
-WAT = timezone(timedelta(hours=1))                       # Nigeria time
+WAT = timezone(timedelta(hours=1))  # Nigeria time
 
 SESSIONS = {}
 
@@ -189,7 +189,7 @@ def flag_for(country):
         if iso:
             return "".join(chr(0x1F1E6 + ord(c) - 65) for c in iso)
 
-    return "\U0001F30D"      # globe for international / unknown
+    return "\U0001F30D"  # globe for international / unknown
 
 
 def place_line(x, when_txt=""):
@@ -208,14 +208,20 @@ def place_line(x, when_txt=""):
 # =========================================================
 # SPORTAPI WITH A MEMORY (saves your daily request limit)
 # =========================================================
+# - Fixtures list: never kept here (sportapi.py caches it for 5 minutes only),
+#   so a thin or partial list can never get stuck.
+# - Team stats / form: remembered for hours (0 API calls on repeat requests).
+# - Failed lookups: remembered 2 minutes (a 404 for a wrong team slug: 1 day).
 
 _MEM = {}
 _MISS = object()
 
 
 def sa_get(path, ttl):
-    """sportapi.get with our own memory on top. Remembers failures too (a wrong
-    team slug is not asked again), so a missing team never costs a call twice."""
+    if path.startswith("/fixtures/"):
+        return sportapi.get(path, ttl)
+
+    ttl = max(ttl, sportapi.STATS_TTL)
 
     hit = _MEM.get(path)
 
@@ -230,7 +236,7 @@ def sa_get(path, ttl):
         msg = str(e)
         if "limit" in msg.lower():
             raise
-        _MEM[path] = (time.time(), 86400 if "404" in msg else 900, _MISS)
+        _MEM[path] = (time.time(), 86400 if "404" in msg else 120, _MISS)
         raise
 
     if len(_MEM) > 4000:
@@ -266,7 +272,7 @@ def parse_market(t):
     if re.search(r"\b1-?up\b|\bone-?up\b", t):
         return "up1"
     if re.search(r"\b2-?up\b|\btwo-?up\b", t):
-        return "win"                      # 2UP replaces the straight win
+        return "win"  # 2UP replaces the straight win
     if re.search(r"\b(gg|btts|bts|both teams|both team)\b", t):
         return "gg"
     if re.search(r"\bover\s*2\.?5\b|\bo2\.?5\b", t):
@@ -657,7 +663,6 @@ UP_KEYS = {
     "up1_home": (1, "home"), "up1_away": (1, "away"),
 }
 
-
 # markets that are not in SportyBet's match list: they are read from the event page when the ticket is built
 PAGE_KEYS = {"under35", "ts_home", "ts_away", "eh_home", "eh_away"}
 
@@ -687,7 +692,7 @@ def o15_ok(h, a, loose=False):
 
 
 def score_market(key, h, a, loose=False, odds=None):
-    r = 0.1 if loose else 0.0          # how much to relax the thresholds
+    r = 0.1 if loose else 0.0  # how much to relax the thresholds
 
     if key == "gg":
         est = ((h["scored"] + a["conceded"]) / 2) * ((a["scored"] + h["conceded"]) / 2)
@@ -714,7 +719,7 @@ def score_market(key, h, a, loose=False, odds=None):
             base = 0.5 * ar["w"] / an + 0.5 * hr["l"] / hn
             side_ok = ar["w"] / an >= 0.4 - r
 
-        score = min(base + 0.10, 0.99)      # winning one half is easier than winning the match
+        score = min(base + 0.10, 0.99)  # winning one half is easier than winning the match
         thr = 0.60 - r
         ok = side_ok
     elif key == "dc_12":
@@ -752,8 +757,8 @@ def score_market(key, h, a, loose=False, odds=None):
         thr = 0.55 - r
         ok = side_ok and min(h["o25"], a["o25"]) >= 0.4 - r and o25avg >= 0.5 - r
     else:
-        hr, _ = venue_record(h, "H")      # home team's record at home
-        ar, _ = venue_record(a, "A")      # away team's record away
+        hr, _ = venue_record(h, "H")  # home team's record at home
+        ar, _ = venue_record(a, "A")  # away team's record away
         hn, an = max(hr["n"], 1), max(ar["n"], 1)
 
         if key == "win_home":
@@ -1174,8 +1179,8 @@ def warm_up_pages(cands, limit=16):
     for c in cands:
         if (c["key"] in UP_KEYS or c["key"] in PAGE_KEYS) and c["ev"]["event_id"] not in ids:
             ids.append(c["ev"]["event_id"])
-        if len(ids) >= limit:
-            break
+            if len(ids) >= limit:
+                break
 
     if not ids:
         return
@@ -1297,7 +1302,7 @@ def rank_events(evs, market, limit):
         o = lowest(ev, group)
         if o:
             return o
-        o25 = lowest(ev, "over25")           # high-scoring games are good for GG and Over 1.5 too
+        o25 = lowest(ev, "over25")  # high-scoring games are good for GG and Over 1.5 too
         return (o25 + 0.3) if o25 and group in ("gg", "over15") else 99
 
     groups = ["gg", "over25", "win", "up1"] if market == "auto" else [market]
@@ -1371,20 +1376,9 @@ def build_ticket(t, s):
     pseudo, league_label = pick_leagues(t, pseudo)
     evs = [p["_ev"] for p in pseudo]
 
-    # matches already sent earlier in this chat are skipped, so every ticket is different
+    # matches sent earlier are NOT skipped any more: the same match can be used again
     sent = s.setdefault("sent", set())
     excluded_n = 0
-
-    if not re.search(r"\b(same|again|repeat)\b", t):
-        before = len(evs)
-        evs = [e for e in evs if e["event_id"] not in sent]
-        excluded_n = before - len(evs)
-
-    if not evs and excluded_n:
-        return (
-            f"I already sent you all {excluded_n} matches I can check for {when}. "
-            f"Say \"reset matches\" if you want to use them again."
-        )
 
     if not evs:
         return (
@@ -1394,7 +1388,7 @@ def build_ticket(t, s):
         )
 
     total_found = len(evs)
-    ranked = rank_events(evs, market, 1000)         # best-looking first, by SportyBet's own odds
+    ranked = rank_events(evs, market, 1000)  # best-looking first, by SportyBet's own odds
 
     # ---- 2. SportAPI fixtures for those days (1 call per day, remembered)
     dates = sorted({datetime.fromtimestamp(e["ms"] / 1000, timezone.utc).date() for e in ranked})
@@ -1492,7 +1486,6 @@ def build_ticket(t, s):
         f = c["f"]
         name = f"{f['home_team']} vs {f['away_team']}"
         needs_page = c["key"] in UP_KEYS or c["key"] in PAGE_KEYS
-        is_up = c["key"] in UP_KEYS
 
         pick, why = resolve_pick(c, allow_up_lookup=(state["up"] > 0))
 
@@ -1630,12 +1623,6 @@ def build_ticket(t, s):
             f"so this ticket reaches {total} odds."
         )
 
-    if short and excluded_n:
-        notes.append(
-            f"{excluded_n} matches from your earlier tickets were left out so you get new ones. "
-            f"Say \"reset matches\" to use them again."
-        )
-
     if unfinished:
         notes.append(
             f"The stats server was slow, so {unfinished} teams were not checked in time. "
@@ -1696,7 +1683,7 @@ def warm_forms_once():
 
 
 def warm_loop():
-    time.sleep(90)          # let SportyBet's match list load first
+    time.sleep(90)  # let SportyBet's match list load first
 
     while True:
         try:
@@ -1915,7 +1902,6 @@ def help_text(lead=""):
         "Every pick also has to pass an Over 1.5 check.\n"
         "Markets I can build from stats right now: 2UP, 1UP, GG, Over 1.5, Over 2.5, Under 3.5, team to score, win either half, double chance.\n"
         "No pick with odds below 1.20 is ever used.\n"
-        "Every new ticket uses different matches from the ones I already sent (say \"reset matches\" to start over).\n"
         f"Bookmakers: {names}"
     )
 
@@ -2072,6 +2058,47 @@ def debug_up(home: str, away: str, n: int = 2, side: str = "home"):
         return {"seconds": round(time.time() - t0, 1), "error": f"{type(e).__name__}: {e}"}
 
 
+@app.get("/api/debug-match")
+def debug_match():
+    """Shows why SportyBet matches are (not) paired with the stats provider's fixtures."""
+
+    d = today()
+
+    try:
+        raw = sa_get(f"/fixtures/date/{d.isoformat()}", sportapi.H1).get("data", [])
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+    statuses = {}
+    for f in raw:
+        k = str(f.get("status"))
+        statuses[k] = statuses.get(k, 0) + 1
+
+    fx = [f for f in raw if f.get("status") == "Scheduled"]
+    evs = sb_window_events(d, d)
+
+    rows = []
+    for ev in evs[:12]:
+        best = None
+        for f in fx:
+            sc = (sim(ev["home"], f["home_team"]) + sim(ev["away"], f["away_team"])) / 2
+            if best is None or sc > best[0]:
+                ts = ts_of(f.get("kickoff_utc"))
+                diff = round((ts * 1000 - ev["ms"]) / 60000) if ts else None
+                best = (round(sc, 2), f["home_team"], f["away_team"], diff)
+        rows.append({"sporty": f"{ev['home']} v {ev['away']}", "closest": best})
+
+    return {
+        "backup_active_today": sportapi._LIMIT["day"] == sportapi._utc_day(),
+        "raw_fixtures": len(raw),
+        "statuses": statuses,
+        "scheduled": len(fx),
+        "sporty_events": len(evs),
+        "sample": raw[:2],
+        "rows": rows,
+    }
+
+
 def calls_today():
     """How many real SportAPI calls were made today (read only, does not add to the count)."""
 
@@ -2093,7 +2120,7 @@ def usage():
     return {
         "sportapi_calls_today": calls_today(),
         "cache": "Upstash Redis (survives restarts)" if getattr(cache, "URL", None)
-                 else "local file (wiped on every Render restart or deploy)",
+        else "local file (wiped on every Render restart or deploy)",
     }
 
 
@@ -2123,7 +2150,7 @@ app.mount(
 
 
 # Run locally:
-# uvicorn app:app --reload
+#   uvicorn app:app --reload
 
 
 # =========================================================
@@ -2145,3 +2172,18 @@ app.router.routes[0:0] = _new
 
 import generic_market
 generic_market.install(globals())
+
+
+# =========================================================
+# ADDED: the "matches already sent" rule is OFF.
+# generic_market.py (basketball, hockey, extra football stats) still has its own
+# skip-already-sent filter, so the list is emptied before every message.
+# This wrapper must stay LAST, after generic_market.install(...).
+# =========================================================
+
+_handle_before_sent_fix = handle
+
+
+def handle(msg, s):
+    s["sent"] = set()
+    return _handle_before_sent_fix(msg, s)
