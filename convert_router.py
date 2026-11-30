@@ -1,7 +1,7 @@
 """Routes a pasted booking code to the right reader and a requested destination to the right creator.
 Direct adapters (SportyBet, MSport) copy Sportradar ids. Everything else goes through the Manage Bet Codes provider.
 Nothing is dropped silently: every skipped, suspended or missing selection is named in the result."""
-import math, re
+import math, re, unicodedata
 from difflib import SequenceMatcher
 import bookmakers as bm, sportybet, msport, managebetcodes as mbc
 
@@ -60,9 +60,50 @@ def fixtures_missing(src, tgt):
     return [f'{l["home"]} v {l["away"]}: {l["market"]} {l["pick"]}' for l in src
             if not any(_same(l["home"], t["home"]) and _same(l["away"], t["away"]) for t in tgt)]
 
+# ---- selections the target bookmaker refuses (e.g. MSport bizCode 19000 "a market of A vs. B") ----
+UNAVAIL = re.compile(r"market of\s+(.+?)\s+vs\.?\s+(.+?)(?=\s*(?:[,;]|\band a market\b|\ba market of\b|$))", re.I | re.S)
+
+def _nn(s):
+    """Like _n, but accents are folded first ('Göztepe' -> 'goztepe')."""
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9 ]", "", s)
+
+def _loose(a, b):
+    a, b = _nn(a), _nn(b)
+    if not a or not b: return False
+    ta, tb = set(a.split()), set(b.split())
+    return SequenceMatcher(None, a, b).ratio() >= 0.75 or ta <= tb or tb <= ta
+
+def _unavailable_pairs(err):
+    """Team-name pairs named in an 'unavailable market' error message."""
+    return [(h.strip(" ."), a.strip(" .\"'}]")) for h, a in UNAVAIL.findall(str(err))]
+
+def _drop_unavailable(legs, pairs):
+    """-> (legs that are left, legs that were removed). A leg goes when both teams match the named fixture;
+    if none does, a single leg matching on one team is taken."""
+    keep, gone = list(legs), []
+    for h, a in pairs:
+        hit = [l for l in keep if _loose(l["home"], h) and _loose(l["away"], a)]
+        if not hit:
+            hit = [l for l in keep if _loose(l["home"], h) or _loose(l["away"], a)]
+            if len(hit) != 1: hit = []
+        for l in hit:
+            keep.remove(l); gone.append(l)
+    return keep, gone
+
 def _create(code, src, tgt, legs, skipped):
     if src in DIRECT_READ and tgt in DIRECT_CREATE:
-        return {**DIRECT_CREATE[tgt](legs), "route": "direct"}
+        cur, dropped = list(legs), []
+        for _ in range(10):
+            try:
+                return {**DIRECT_CREATE[tgt](cur), "route": "direct", "legs_used": cur, "dropped": dropped}
+            except Exception as e:
+                pairs = _unavailable_pairs(e)
+                keep, gone = _drop_unavailable(cur, pairs) if pairs else (cur, [])
+                if not gone: raise
+                cur, dropped = keep, dropped + gone
+                if not cur: raise RuntimeError(f"None of the selections are available on {bm.label(tgt)}.")
+        raise RuntimeError(f"Too many selections are not available on {bm.label(tgt)}.")
     ks, kt = mbc.provider_key(src, bm.label(src)), mbc.provider_key(tgt, bm.label(tgt))
     if not (mbc.enabled() and ks and kt): raise RuntimeError(why_not(tgt if not kt else src))
     r = mbc.convert(code, ks, kt)
@@ -96,12 +137,16 @@ def convert_for_chat(code, source, target, allow_partial=False):
         return {"ticket": legs, "needs_confirmation": True, "bookable_legs": names(legs), "suspended_legs": names(skipped), "not_listed_by_source": unlisted,
                 "message": "Some selections cannot be converted. Tell the user exactly which, and only retry with allow_partial=true if they agree."}
     res = _create(code, src, tgt, legs, skipped)
+    legs = res.get("legs_used", legs)  # selections the target refused are already taken out
+    unavailable = [f'{l["home"]} v {l["away"]}' for l in res.get("dropped", [])]
     warn = []
+    if unavailable: warn.append(f"{len(unavailable)} match(es) are not available on {bm.label(tgt)} and were skipped: {unavailable}")
     if res.get("missing"): warn.append(f"{len(res['missing'])} selection(s) could not be found in the new code (check each; team names may be spelled differently): {res['missing']}")
     if res.get("verified") is False: warn.append(f"The new code could not be read back, so its legs are unconfirmed ({res.get('verify_error', 'direct route')}).")
     if res.get("provider_partial"): warn.append(f"The provider reports a partial conversion: {res.get('provider_counts')}.")
     new = {"code": res["code"], "games": len(legs), "odds": prod(legs)}
     return {**new, "from": bm.label(src), "to": bm.label(tgt), "route": res["route"], "converted_legs": names(legs), "skipped_suspended_legs": names(skipped),
+            "skipped_unavailable": unavailable,
             "not_listed_by_source": unlisted, "verified": res.get("verified", res.get("legs_confirmed") is not None), "missing_from_new_code": res.get("missing", []),
             "new_code_selections": res.get("new_code_selections"), "warnings": warn,
             "odds_note": "Odds shown are the source bookmaker's; the target may price them differently.", "ticket": legs, "new_code": new}
