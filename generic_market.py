@@ -432,6 +432,22 @@ def build(t, s, sp, g):
     return out
 
 
+def combined_note(legs):
+    """Chance that EVERY leg wins, from the model chances (legs treated as independent). Honest about long accumulators."""
+    ps = [l.get("model_p") for l in legs]
+    if not legs or any(x is None for x in ps):
+        return ""
+    c = 1.0
+    for x in ps:
+        c *= x
+    odds = 1.0
+    for l in legs:
+        odds *= l["odds"]
+    return (f"Chance that all {len(legs)} legs win, by my model (legs treated as independent): {c:.1%}. "
+            f"At {odds:.2f} odds that is roughly 1 in {1 / c:.0f}. Each leg alone is a likely pick, "
+            f"but the more legs you stack, the less likely the whole ticket is to land.")
+
+
 def annotate_basketball(legs, evs, sp):
     """Checks explicit 'total points over/under X incl. overtime' picks against the model.
     Keeps a pick when the model gives it at least 50%; drops it when the model leans the other way.
@@ -550,7 +566,8 @@ def predict_basketball(t, s, evs, when, count, target, g):
     except Exception as ex:
         code_line = f"Ticket built, but SportyBet booking failed: {type(ex).__name__}: {ex}\nTotal odds {total}"
 
-    notes = [funnel(), "All picks include overtime, and each one has the model chance and confidence in its note."]
+    notes = [funnel(), "All picks include overtime, and each one has the model chance and confidence in its note.", combined_note(legs)]
+    notes = [n for n in notes if n]
     if target and total < target * 0.9:
         notes.append(f"Only {len(legs)} selections passed the checks, so this ticket reaches {total} odds, "
                      f"not {target:g}. I do not lower the standard to hit a number.")
@@ -689,6 +706,8 @@ def predict_football_stats(t, s, sp, evs, when, count, target, g):
 
     notes = [f"{len(usable)} matches had enough statistics. Full-match totals only; each pick has its model chance "
              f"and confidence in its note."]
+    if combined_note(legs):
+        notes.append(combined_note(legs))
     if s.get("_excluded_n"):
         notes.append(f"{s['_excluded_n']} matches were left out because I already put them in an earlier ticket "
                      f"in this chat. Say \"reset matches\" to use them again.")
