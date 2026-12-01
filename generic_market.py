@@ -528,10 +528,11 @@ def annotate_basketball(legs, evs, sp):
 
 
 def predict_basketball(t, s, evs, when, count, target, g):
-    """Different stats-based picks (totals, winner, handicap, all incl. overtime) from real SportyBet boards."""
+    """Different stats-based picks (totals, winner, handicap, all incl. overtime) from real SportyBet boards.
+    Only likely, low-priced picks are used (see basketball_model.py: odds 1.20 to 1.55, model chance 68%+)."""
     import basketball_model as bm
     relaxed = bool(re.search(r"\b(risky|risk|loose)\b", t))
-    evs = evs[:24]
+    evs = evs[:40]  # the filter is strict, so more matches are looked at to find enough that pass
     report = {}
     proj = bm.project_events(evs, report=report)
 
@@ -569,7 +570,7 @@ def predict_basketball(t, s, evs, when, count, target, g):
         hint = ("\nThe games still to come in this window are not in my stats provider. Try tomorrow's games, "
                 "or ask again when more games are listed." if not report.get("matched") else "")
         return (f"No basketball match for {when} could be judged, and I do not guess without data.\n" + funnel() + hint)
-    evs2 = [e for e in evs if e["event_id"] in proj][:16]
+    evs2 = [e for e in evs if e["event_id"] in proj][:24]
 
     pool = ThreadPoolExecutor(max_workers=4)
     futs = {pool.submit(sportybet.event_markets, e["event_id"]): e for e in evs2}
@@ -591,9 +592,8 @@ def predict_basketball(t, s, evs, when, count, target, g):
 
     if not any(by_family.values()):
         return (f"{len(proj)} basketball matches had enough stats data, but no selection passed: "
-                f"I need a model chance of at least {bm.MIN_P:.0%}, odds of at least {bm.MIN_ODDS:.2f}, and a "
-                f"{bm.MIN_EDGE * 100:.0f}-point edge over SportyBet's implied chance. "
-                f"Add \"risky\" to loosen it a little.\n" + funnel())
+                f"I only use picks priced {bm.MIN_ODDS:.2f} to {bm.MAX_ODDS:.2f} where my model chance is at least "
+                f"{bm.MIN_P:.0%}. Add \"risky\" to loosen it a little.\n" + funnel())
 
     legs, used, hit = [], set(), None
 
