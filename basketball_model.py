@@ -3,13 +3,19 @@
 What it uses (all real data, nothing invented):
   - each team's last 10 finished games: points scored and points allowed (SportAPI)
   - SportyBet's real market board for the match: totals, winner and handicap, all INCLUDING overtime
+    (every line SportyBet lists is looked at, so safer alternative lines are found, not only the main 50/50 line)
 
 The method, in plain words:
   projected home points = average of (home points scored, away points allowed)
   projected away points = average of (away points scored, home points allowed)
   projected total / margin -> a normal-curve chance for each real SportyBet line
-A selection is only returned when
-  model chance >= 60%  AND  odds >= 1.20  AND  model chance beats SportyBet's implied chance by 2 points.
+  that chance is pulled 15% towards 50% (the model is simple, so it is never allowed to be over-sure)
+
+A selection is only returned when ALL of these hold:
+  - model chance >= 68%                      (BB_MIN_P)
+  - odds between 1.20 and 1.55               (BB_MIN_ODDS / BB_MAX_ODDS): a higher price means a lower chance
+  - the model chance is not below SportyBet's implied chance (no negative edge)
+Of the selections that pass, the MOST LIKELY one is chosen for each market family, not the highest-priced one.
 Confidence = model chance x data coverage (games used / 10). If a team has fewer than 6 finished games,
 the match is skipped: no data, no prediction.
 
@@ -17,6 +23,7 @@ Not in the model: injuries, lineups, rest days, home-court boost. The API's fina
 include overtime, which is why only the "incl. overtime" markets are judged.
 """
 import math
+import os
 import re
 import statistics
 import time
@@ -29,17 +36,26 @@ from market_catalogue import classify, line_param
 
 N_GAMES = 10
 MIN_GAMES = 6
-MIN_P = 0.60
-MIN_EDGE = 0.02
-MIN_ODDS = 1.20
+MIN_P = float(os.getenv("BB_MIN_P", "0.68"))          # model chance must be at least this (after the safety shrink)
+MIN_EDGE = 0.0                                        # model chance must not be below SportyBet's implied chance
+MIN_ODDS = float(os.getenv("BB_MIN_ODDS", "1.20"))    # no pick below this price
+MAX_ODDS = float(os.getenv("BB_MAX_ODDS", "1.55"))    # no pick above this price: higher price = lower chance
+RELAX_ODDS = 0.25                                     # "risky" lets the ceiling rise by this much
+SHRINK = 0.85                                         # how much of the model's lean over 50% is trusted
 SD_TOTAL_FLOOR = 8.0
 SD_MARGIN_FLOOR = 7.0
 DISCLAIMER = ("Based on final scores only (no injuries, lineups or rest days). "
+              "Chances are pulled towards 50% for safety. "
               "Confidence = model chance x games of data used / 10.")
 
 
 def _phi(x):
     return 0.5 * (1 + math.erf(x / math.sqrt(2)))
+
+
+def _shrink(p):
+    """The model is simple, so only part of its lean away from 50% is trusted."""
+    return 0.5 + (p - 0.5) * SHRINK
 
 
 def _norm(s):
@@ -304,22 +320,22 @@ def project_events(evs, budget=40, report=None):
 
 
 # ------------------------------------------------------------------
-# chances
+# chances (each one pulled towards 50% by SHRINK)
 # ------------------------------------------------------------------
 
 def p_total(proj, line, side):
     p_over = 1 - _phi((line - proj["mu_total"]) / proj["sd_total"])
-    return p_over if side == "over" else 1 - p_over
+    return _shrink(p_over if side == "over" else 1 - p_over)
 
 
 def p_winner(proj, side):
     p_home = _phi(proj["mu_margin"] / proj["sd_margin"])
-    return p_home if side == "home" else 1 - p_home
+    return _shrink(p_home if side == "home" else 1 - p_home)
 
 
 def p_handicap(proj, side, h):
     m = proj["mu_margin"] if side == "home" else -proj["mu_margin"]
-    return _phi((m + h) / proj["sd_margin"])
+    return _shrink(_phi((m + h) / proj["sd_margin"]))
 
 
 def confidence(proj, p):
@@ -342,8 +358,10 @@ def note_total(proj, side, line, p, odds=None):
 # ------------------------------------------------------------------
 
 def candidates_for_event(ev, proj, markets, relaxed=False):
+    """Every line on the board is judged. Only likely, low-priced selections are kept."""
     min_p = MIN_P - 0.05 if relaxed else MIN_P
-    min_edge = -0.02 if relaxed else MIN_EDGE
+    min_edge = -0.03 if relaxed else MIN_EDGE
+    max_odds = MAX_ODDS + (RELAX_ODDS if relaxed else 0)
     out = []
     for m in markets:
         if m.get("status") not in (None, 0):
@@ -361,6 +379,8 @@ def candidates_for_event(ev, proj, markets, relaxed=False):
             try:
                 odds = float(o["odds"])
             except Exception:
+                continue
+            if odds < MIN_ODDS or odds > max_odds:      # price check first: saves the maths for prices we never use
                 continue
             fam = p = None
             if isinstance(sd.get("total"), float) and (lab.startswith("over") or lab.startswith("under")):
@@ -383,7 +403,7 @@ def candidates_for_event(ev, proj, markets, relaxed=False):
                 why = (f"{_lead(proj)} Projected margin {proj['mu_margin']:+.1f} for {proj['h_name']}. "
                        f"Model chance {team} cover {h:+g} (incl. overtime): {p:.0%} vs SportyBet's implied {1 / odds:.0%}. "
                        f"Confidence {confidence(proj, p)}%. {DISCLAIMER}")
-            if fam is None or odds < MIN_ODDS or p < min_p or p - 1 / odds < min_edge:
+            if fam is None or p < min_p or p - 1 / odds < min_edge:
                 continue
             out.append({
                 "family": fam, "p": p, "odds": odds, "ev": p * odds - 1,
@@ -401,9 +421,11 @@ def candidates_for_event(ev, proj, markets, relaxed=False):
 
 
 def best_per_family(cands):
-    """One best candidate (highest expected value) for each family of one match."""
+    """The MOST LIKELY candidate for each family of one match (ties go to the lower price).
+    This used to pick the highest expected value, which favours big prices around 2.00 and low chances."""
     best = {}
     for c in cands:
-        if c["family"] not in best or c["ev"] > best[c["family"]]["ev"]:
+        cur = best.get(c["family"])
+        if cur is None or (c["p"], -c["odds"]) > (cur["p"], -cur["odds"]):
             best[c["family"]] = c
     return best
