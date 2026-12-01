@@ -1,13 +1,14 @@
 """BetOracle accounts: sign up with a 6-digit email code, sign in, forgot / reset password,
-change password. Needs no extra packages (hashing, tokens and Brevo calls use the standard library).
+change password. Users now live in kvstore.py (Upstash Redis), so they survive every Render deploy.
 
 Environment variables (set them on Render):
   AUTH_SECRET     long random text used to sign tokens (required in production)
   BREVO_API_KEY   your Brevo API key (v3). Without it, emails are printed to the log instead.
   MAIL_FROM       a sender address you verified in Brevo
   SITE_URL        https://betoracle.onrender.com
-  DB_PATH         where users are stored (default users.db). Render wipes local files on every
-                  deploy, so point this at a persistent disk or move users to a hosted database.
+  UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN   where users are stored (see kvstore.py)
+  ADMIN_EMAILS    comma separated; these accounts get unlimited free access
+                  (default: Adedayo3436@gmail.com, Yolamide649@gmail.com)
 """
 import os, time, hmac, hashlib, base64, json, sqlite3, threading, secrets, urllib.request
 
@@ -15,21 +16,94 @@ from fastapi import APIRouter, HTTPException, Header
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
+import kvstore as kv
+
 router = APIRouter(prefix="/api/auth")
 
 SECRET = os.getenv("AUTH_SECRET", "change-this-secret").encode()
 SITE = os.getenv("SITE_URL", "https://betoracle.onrender.com").rstrip("/")
 BREVO_KEY = os.getenv("BREVO_API_KEY", "")
 MAIL_FROM = os.getenv("MAIL_FROM", "")
+ADMINS = {e.strip().lower() for e in
+          os.getenv("ADMIN_EMAILS", "adedayo3436@gmail.com,yolamide649@gmail.com").split(",") if e.strip()}
 
 CODE_TTL = 600        # a code works for 10 minutes
 CODE_TRIES = 5        # wrong guesses allowed per code
 RESEND_WAIT = 30      # seconds between emails to the same address
 
-_db = sqlite3.connect(os.getenv("DB_PATH", "users.db"), check_same_thread=False)
-_db.execute("create table if not exists users(email text primary key, name text, pw text, verified int default 0, created real)")
-_db.execute("create table if not exists codes(email text primary key, h text, exp real, tries int default 0, sent real)")
-_lock = threading.Lock()
+_ucache = {}          # email -> (time, user): saves storage calls, always refreshed when a user is saved
+_ulock = threading.Lock()
+UCACHE_TTL = 20
+
+
+# ---------- storage helpers ----------
+
+def _busy(e):
+    print("STORAGE ERROR:", type(e).__name__, e, flush=True)
+    raise HTTPException(503, "The account service is busy. Try again in a moment.")
+
+
+def _get(key):
+    try:
+        return kv.get(key)
+    except Exception as e:
+        _busy(e)
+
+
+def _set(key, value, ex=None):
+    try:
+        kv.set(key, value, ex)
+    except Exception as e:
+        _busy(e)
+
+
+def _del(key):
+    try:
+        kv.delete(key)
+    except Exception as e:
+        _busy(e)
+
+
+def load_user(email):
+    """The user record (a dict) or None."""
+    now = time.time()
+    with _ulock:
+        hit = _ucache.get(email)
+    if hit and now - hit[0] < UCACHE_TTL:
+        return dict(hit[1]) if hit[1] else None
+    u = _get(f"user:{email}")
+    with _ulock:
+        _ucache[email] = (now, u)
+    return dict(u) if u else None
+
+
+def save_user(u):
+    _set(f"user:{u['email']}", u)
+    with _ulock:
+        _ucache[u["email"]] = (time.time(), dict(u))
+
+
+def _import_old_users():
+    """One time: copy users from the old users.db file into the new store (only the ones not there yet)."""
+    try:
+        path = os.getenv("DB_PATH", "users.db")
+        if not os.path.exists(path):
+            return
+        old = sqlite3.connect(path)
+        rows = old.execute("select email,name,pw,verified,created from users").fetchall()
+        n = 0
+        for email, name, pw, verified, created in rows:
+            if kv.get(f"user:{email}") is None:
+                kv.set(f"user:{email}", {"email": email, "name": name, "pw": pw, "verified": int(verified or 0),
+                                         "created": created, "premium_until": 0, "plan": "", "free_day": ""})
+                n += 1
+        if n:
+            print(f"AUTH: moved {n} user(s) from {path} into the new store", flush=True)
+    except Exception as e:
+        print("AUTH import skipped:", type(e).__name__, e, flush=True)
+
+
+threading.Thread(target=_import_old_users, daemon=True).start()
 
 
 # ---------- helpers ----------
@@ -99,11 +173,6 @@ def code_mail(code, link):
     )
 
 
-def get_user(email):
-    with _lock:
-        return _db.execute("select email,name,pw,verified from users where email=?", (email,)).fetchone()
-
-
 def clean(email):
     return (email or "").strip().lower()
 
@@ -115,21 +184,19 @@ def code_hash(email, code):
 def issue_and_mail_code(email):
     """Create a fresh 6-digit code (replacing any old one) and email it."""
     code = f"{secrets.randbelow(10**6):06d}"
-    with _lock:
-        _db.execute("insert or replace into codes(email,h,exp,tries,sent) values(?,?,?,0,?)",
-                    (email, code_hash(email, code), time.time() + CODE_TTL, time.time()))
-        _db.commit()
+    _set(f"code:{email}", {"h": code_hash(email, code), "exp": time.time() + CODE_TTL, "tries": 0, "sent": time.time()},
+         ex=CODE_TTL + 120)
     link = f"{SITE}/api/auth/verify?token={make_token('verify', email, 86400 * 3)}"
     send_mail(email, f"{code} is your BetOracle code", code_mail(code, link))
 
 
 def session_user(authorization):
-    """Return the signed-in user row, or 401."""
+    """Return the signed-in user record (dict), or 401."""
     try:
         d = read_token(authorization.replace("Bearer ", "").strip(), "session")
     except HTTPException:
         raise HTTPException(401, "Your session has expired. Sign in again.")
-    u = get_user(d["e"])
+    u = load_user(d["e"])
     if not u:
         raise HTTPException(401, "Your session has expired. Sign in again.")
     return u
@@ -180,19 +247,19 @@ def signup(b: SignUp):
     if "@" not in email or len(b.password) < 8 or not b.name.strip():
         raise HTTPException(400, "Enter your name, a valid email and a password of at least 8 characters.")
 
-    u = get_user(email)
+    u = load_user(email)
 
-    if u and u[3]:
+    if u and u.get("verified"):
         raise HTTPException(400, "An account with this email already exists. Sign in instead.")
 
     # an unverified account with this email is simply replaced, so fixing a typo and signing up again works
-    with _lock:
-        _db.execute("insert or replace into users(email,name,pw,verified,created) values(?,?,?,0,?)",
-                    (email, b.name.strip()[:60], hash_pw(b.password), time.time()))
-        _db.commit()
+    save_user({"email": email, "name": b.name.strip()[:60], "pw": hash_pw(b.password), "verified": 0,
+               "created": time.time(), "premium_until": 0, "plan": "", "free_day": ""})
 
     try:
         issue_and_mail_code(email)
+    except HTTPException:
+        raise
     except Exception as e:
         print("MAIL ERROR:", type(e).__name__, e, flush=True)
         raise HTTPException(502, "Your account was created but the verification email could not be sent. Try again in a minute.")
@@ -203,45 +270,42 @@ def signup(b: SignUp):
 @router.post("/verify-code")
 def verify_code(b: VerifyCode):
     email, code = clean(b.email), b.code.strip()
-    u = get_user(email)
-
-    with _lock:
-        row = _db.execute("select h,exp,tries from codes where email=?", (email,)).fetchone()
+    u = load_user(email)
+    row = _get(f"code:{email}")
 
     if not u or not row:
         raise HTTPException(400, "That code is wrong or has expired. Tap Resend code.")
 
-    if row[1] < time.time() or row[2] >= CODE_TRIES:
+    if row["exp"] < time.time() or row["tries"] >= CODE_TRIES:
         raise HTTPException(400, "That code has expired or had too many tries. Tap Resend code.")
 
-    if not hmac.compare_digest(row[0], code_hash(email, code)):
-        with _lock:
-            _db.execute("update codes set tries=tries+1 where email=?", (email,))
-            _db.commit()
+    if not hmac.compare_digest(row["h"], code_hash(email, code)):
+        row["tries"] += 1
+        _set(f"code:{email}", row, ex=CODE_TTL + 120)
         raise HTTPException(400, "That code isn't right. Check it and try again.")
 
-    with _lock:
-        _db.execute("update users set verified=1 where email=?", (email,))
-        _db.execute("delete from codes where email=?", (email,))
-        _db.commit()
+    u["verified"] = 1
+    save_user(u)
+    _del(f"code:{email}")
 
-    return {"token": make_token("session", u[0], 86400 * 30), "name": u[1]}
+    return {"token": make_token("session", u["email"], 86400 * 30), "name": u["name"]}
 
 
 @router.post("/resend")
 def resend(b: Resend):
     email = clean(b.email)
-    u = get_user(email)
+    u = load_user(email)
 
-    if u and not u[3]:
-        with _lock:
-            row = _db.execute("select sent from codes where email=?", (email,)).fetchone()
+    if u and not u.get("verified"):
+        row = _get(f"code:{email}")
 
-        if row and time.time() - row[0] < RESEND_WAIT:
+        if row and time.time() - row["sent"] < RESEND_WAIT:
             raise HTTPException(429, "Wait a few seconds before asking for another code.")
 
         try:
             issue_and_mail_code(email)
+        except HTTPException:
+            raise
         except Exception as e:
             print("MAIL ERROR:", type(e).__name__, e, flush=True)
             raise HTTPException(502, "The email could not be sent. Try again in a minute.")
@@ -253,36 +317,37 @@ def resend(b: Resend):
 def verify(token: str):
     """Kept so the 'tap here' link in the email still works."""
     email = read_token(token, "verify")["e"]
+    u = load_user(email)
 
-    with _lock:
-        _db.execute("update users set verified=1 where email=?", (email,))
-        _db.execute("delete from codes where email=?", (email,))
-        _db.commit()
+    if u:
+        u["verified"] = 1
+        save_user(u)
+        _del(f"code:{email}")
 
     return RedirectResponse("/?verified=1")
 
 
 @router.post("/signin")
 def signin(b: SignIn):
-    u = get_user(clean(b.email))
+    u = load_user(clean(b.email))
 
-    if not u or not check_pw(b.password, u[2]):
+    if not u or not check_pw(b.password, u["pw"]):
         raise HTTPException(401, "Wrong email or password.")
 
-    if not u[3]:
+    if not u.get("verified"):
         raise HTTPException(403, "Verify your email first. Enter the code we sent you.")
 
-    return {"token": make_token("session", u[0], 86400 * 30), "name": u[1]}
+    return {"token": make_token("session", u["email"], 86400 * 30), "name": u["name"]}
 
 
 @router.post("/forgot")
 def forgot(b: Forgot):
-    u = get_user(clean(b.email))
+    u = load_user(clean(b.email))
 
-    if u and u[3]:
-        link = f"{SITE}/?reset={make_token('reset', u[0], 3600, u[2][-8:])}"
+    if u and u.get("verified"):
+        link = f"{SITE}/?reset={make_token('reset', u['email'], 3600, u['pw'][-8:])}"
         try:
-            send_mail(u[0], "Reset your BetOracle password", mail_body("Reset your password", "Tap the button to choose a new password. The link works for one hour.", link, "Choose new password"))
+            send_mail(u["email"], "Reset your BetOracle password", mail_body("Reset your password", "Tap the button to choose a new password. The link works for one hour.", link, "Choose new password"))
         except Exception as e:
             print("MAIL ERROR:", type(e).__name__, e, flush=True)
 
@@ -295,14 +360,13 @@ def reset(b: Reset):
         raise HTTPException(400, "Use at least 8 characters for your password.")
 
     d = read_token(b.token, "reset")
-    u = get_user(d["e"])
+    u = load_user(d["e"])
 
-    if not u or u[2][-8:] != d["h"]:  # the link stops working once the password has changed
+    if not u or u["pw"][-8:] != d["h"]:  # the link stops working once the password has changed
         raise HTTPException(400, "This link is invalid or has expired.")
 
-    with _lock:
-        _db.execute("update users set pw=? where email=?", (hash_pw(b.password), u[0]))
-        _db.commit()
+    u["pw"] = hash_pw(b.password)
+    save_user(u)
 
     return {"ok": True}
 
@@ -314,15 +378,14 @@ def change_password(b: ChangePw, authorization: str = Header("")):
     if len(b.new_password) < 8:
         raise HTTPException(400, "Use at least 8 characters for your new password.")
 
-    if not check_pw(b.current_password, u[2]):
+    if not check_pw(b.current_password, u["pw"]):
         raise HTTPException(400, "Your current password is wrong.")
 
     if b.current_password == b.new_password:
         raise HTTPException(400, "Choose a password that is different from your current one.")
 
-    with _lock:
-        _db.execute("update users set pw=? where email=?", (hash_pw(b.new_password), u[0]))
-        _db.commit()
+    u["pw"] = hash_pw(b.new_password)
+    save_user(u)
 
     return {"ok": True}
 
@@ -330,4 +393,4 @@ def change_password(b: ChangePw, authorization: str = Header("")):
 @router.get("/me")
 def me(authorization: str = Header("")):
     u = session_user(authorization)
-    return {"email": u[0], "name": u[1]}
+    return {"email": u["email"], "name": u["name"], "admin": u["email"] in ADMINS}
