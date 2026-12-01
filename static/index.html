@@ -121,6 +121,14 @@ body.app #app{display:flex}
 .cc .cpy svg{width:18px;height:18px}
 .cc.done{background:var(--okbg)}.cc.done .cpy{color:var(--win)}
 .t .cmeta{margin-top:10px;font:800 21px/1.25 var(--f);letter-spacing:-.01em;color:var(--ink)}
+.t .upg{margin-top:4px;border:0;background:var(--red);color:#fff;border-radius:99px;padding:10px 20px;font-weight:700;font-size:15px;transition:transform .15s}
+.t .upg:hover{transform:translateY(-2px)}
+.plist{display:grid;gap:10px;margin-top:16px}
+.plan{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;padding:14px 16px;border-radius:18px;border:1.5px solid var(--ash2);background:var(--surf);color:var(--ink);font-weight:700;font-size:16px;text-align:left;transition:border-color .2s}
+.plan:hover{border-color:var(--ink)}
+.plan small{display:block;color:var(--mute);font-weight:500;font-size:13px}
+.plan b{font-size:18px;white-space:nowrap}
+.plan.best{border-color:var(--red)}
 .slow{color:var(--mute);font-size:14px}
 .t strong{font-weight:700}
 .t .cd{display:inline-flex;margin:4px 6px 4px 0;border:0;cursor:pointer;color:var(--ink);transition:background .2s}
@@ -306,6 +314,10 @@ body.app #app{display:flex}
   </div>
  </div>
 
+ <div class="grp"><h3>Plan</h3>
+  <div class="rows"><button class="row" id="planRow" type="button"><span id="planTxt">Free plan<small>1 ticket of about 2 odds a day</small></span><svg aria-hidden="true"><use href="#cv"/></svg></button></div>
+ </div>
+
  <div class="grp"><h3>Chat</h3>
   <div class="rows">
    <label class="row" style="font-size:16px"><span>Convert codes to<small>Used by the Convert a code shortcut</small></span>
@@ -328,6 +340,14 @@ body.app #app{display:flex}
 
  <button class="out" id="logout" type="button">Log out</button>
  <div class="sfine">BetOracle.ai. Bet responsibly. 18+ only.</div>
+</div></div>
+
+<!-- plans -->
+<div class="ov mid" id="plans"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="plT">
+ <h3 id="plT">Go premium</h3><p>Unlimited tickets at any odds, every day. Pay with Paystack.</p>
+ <div class="plist" id="plist"></div>
+ <div class="msg" id="plMsg" role="status"></div>
+ <div class="acts" style="grid-template-columns:1fr"><button class="no" id="plNo" type="button">Not now</button></div>
 </div></div>
 
 <!-- confirm -->
@@ -518,6 +538,7 @@ const chip=code=>`<button type="button" class="cd" data-code="${code}" aria-labe
 const codeCard=(code,bk)=>{bk=bkKey(bk);return `<button type="button" class="cc" data-code="${code}" aria-label="Copy ${bkName(bk)} code ${code}">${logo(bk)}<span><span class="bk">${bkName(bk)}</span><span class="cv2">${code}</span></span><span class="cpy"><svg aria-hidden="true"><use href="#cp"/></svg><span class="lbl">Copy</span></span></button>`};
 const inline=t=>esc(t).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(TOKEN,(m,c)=>chip(c));
 function render(text){
+ const hasHead=/\b\d+ legs?, [\d.]+ odds\b/.test(text);
  return text.trim().split(/\n{2,}/).map(block=>{
   let out='',buf=[],quote=[];
   const flush=()=>{
@@ -525,8 +546,9 @@ function render(text){
    if(quote.length)out+='<blockquote>'+quote.join(' ')+'</blockquote>';
    buf=[];quote=[]};
   for(const ln of block.split('\n')){
+   if(/^\s*\[\[upgrade\]\]\s*$/.test(ln)){flush();out+='<button type="button" class="upg" data-upgrade>Go premium</button>';continue}
    const m=ln.match(CODELINE);
-   if(m){flush();out+=codeCard(m[1],m[2]);const rest=(m[3]||'').replace(/^[\s—–-]+/,'').trim();if(rest)out+='<div class="cmeta">'+inline(rest.replace(/\.$/,''))+'</div>';continue}
+   if(m){flush();out+=codeCard(m[1],m[2]);const rest=(m[3]||'').replace(/^[\s—–-]+/,'').trim();if(rest&&!hasHead)out+='<div class="cmeta">'+inline(rest.replace(/\.$/,''))+'</div>';continue}
    if(/^\s*>/.test(ln)){if(buf.length){out+='<p>'+buf.join('<br>')+'</p>';buf=[]}quote.push(inline(ln.replace(/^\s*>\s?/,'')));continue}
    if(quote.length){out+='<blockquote>'+quote.join(' ')+'</blockquote>';quote=[]}
    buf.push(inline(ln))}
@@ -556,6 +578,7 @@ function renderAll(){
  wrap.innerHTML='';history_.forEach(m=>addMsg(m.role,m.content))}
 
 wrap.addEventListener('click',e=>{
+ if(e.target.closest('[data-upgrade]')){openPlans();return}
  const c=e.target.closest('[data-code]');if(!c)return;
  const code=c.dataset.code,use=c.querySelector('use'),lbl=c.querySelector('.lbl');
  const done=()=>{c.classList.add('done');use.setAttribute('href','#ck');if(lbl)lbl.textContent='Copied';setTimeout(()=>{c.classList.remove('done');use.setAttribute('href','#cp');if(lbl)lbl.textContent='Copy'},1600)};
@@ -596,7 +619,7 @@ async function ask(text){
   history_.push({role:'assistant',content:reply});saveHist();
  }catch(e){
   wait.remove();history_.pop();
-  addMsg('assistant',e.message==='Failed to fetch'?'Can’t reach the server. Check your connection and try again.':e.message,'err');
+  addMsg('assistant',/failed to fetch|load failed|networkerror/i.test(e.message)?'Couldn’t reach the server. It may be restarting. Try again in a moment.':e.message,'err');
   input.value=text;grow()}
  finally{clearTimeout(slow);busy=false;go.disabled=!input.value.trim();input.focus()}}
 function grow(){input.style.height='auto';input.style.height=Math.min(input.scrollHeight,140)+'px';go.disabled=busy||!input.value.trim()}
@@ -625,6 +648,7 @@ function openSheet(){
  $('#sAv').textContent=(em[0]||'B').toUpperCase();
  $('#book').value=book();
  applyTheme(themePref());
+ loadPlan();
  $('#fPass').hidden=true;$('#pwToggle').setAttribute('aria-expanded','false');$('#fPass').reset();
  sheet.classList.add('open');$('#sheetX').focus()}
 function closeSheet(){sheet.classList.remove('open')}
@@ -648,7 +672,48 @@ $('#logout').onclick=async()=>{
 
 document.addEventListener('keydown',e=>{
  if(e.key!=='Escape')return;
- if(cfDone)cfDone(false);else if(sheet.classList.contains('open'))closeSheet();else closeAuth()});
+ if(cfDone)cfDone(false);else if($('#plans').classList.contains('open'))$('#plans').classList.remove('open');else if(sheet.classList.contains('open'))closeSheet();else closeAuth()});
+
+/* ---------- premium ---------- */
+let plan=null;
+const naira=n=>'₦'+Number(n).toLocaleString('en-NG');
+const fdate=ts=>new Date(ts*1000).toLocaleDateString('en-NG',{day:'numeric',month:'short',year:'numeric'});
+async function api(path,opt={}){
+ const r=await fetch(path,{...opt,headers:{'Content-Type':'application/json',Authorization:'Bearer '+token(),...(opt.headers||{})}});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok){const e=new Error(typeof j.detail==='string'?j.detail:'Something went wrong. Try again.');e.status=r.status;throw e}
+ return j}
+function paintPlan(){
+ if(!plan)return;
+ const head=plan.plan==='admin'?'Admin · unlimited':plan.plan==='premium'?'Premium':'Free plan';
+ const sub=plan.plan==='admin'?'Free for you':plan.plan==='premium'?'Unlimited tickets until '+fdate(plan.until):'1 ticket of about '+plan.free_odds+' odds a day';
+ $('#planTxt').innerHTML=head+'<small>'+sub+'</small>'}
+async function loadPlan(){try{plan=await api('/api/pay/status');paintPlan()}catch(_){}}
+async function openPlans(){
+ closeSheet();
+ if(!plan)await loadPlan();
+ if(plan&&plan.plan==='admin'){const em=$('#empty');if(em)em.remove();addMsg('assistant','Your account has free unlimited access.');return}
+ const box=$('#plist');box.innerHTML='';$('#plMsg').textContent='';$('#plMsg').className='msg';
+ (plan?plan.plans:[]).forEach(p=>{
+  const b=document.createElement('button');b.type='button';b.className='plan'+(p.id==='yearly'?' best':'');
+  b.innerHTML='<span>'+esc(p.label)+'<small>'+p.days+' days'+(p.save>0?' · save '+p.save+'%':'')+'</small></span><b>'+naira(p.naira)+'</b>';
+  b.onclick=()=>checkout(p.id);box.appendChild(b)});
+ $('#plans').classList.add('open')}
+async function checkout(id){
+ const m=$('#plMsg');m.className='msg';m.textContent='Opening Paystack…';
+ try{const j=await api('/api/pay/init',{method:'POST',body:JSON.stringify({plan:id})});location.href=j.url}
+ catch(e){m.className='msg err';m.textContent=e.message}}
+async function confirmPay(ref){
+ const em=$('#empty');if(em)em.remove();
+ const w=addMsg('assistant','Checking your payment…');
+ try{
+  plan=await api('/api/pay/verify',{method:'POST',body:JSON.stringify({reference:ref})});paintPlan();
+  w.querySelector('.t').innerHTML=render('Payment received. Premium is on until '+fdate(plan.until)+'. Ask for any ticket at any odds.')
+ }catch(e){w.querySelector('.t').innerHTML=render(e.message)}
+ toEnd()}
+$('#planRow').onclick=()=>{if(plan&&plan.plan==='admin')return;openPlans()};
+$('#plNo').onclick=()=>$('#plans').classList.remove('open');
+$('#plans').onclick=e=>{if(e.target.id==='plans')$('#plans').classList.remove('open')};
 
 /* ---------- app state ---------- */
 function setNavSignedOut(){
@@ -676,4 +741,6 @@ const q=new URLSearchParams(location.search);
 if(q.get('reset')){$('#fReset [name=token]').value=q.get('reset');openAuth('reset')}
 else if(q.get('verified')){openAuth('signin');setTimeout(()=>good($('#fSignin .msg'),'Email verified. You can sign in now.'),500)}
 else if(token())enterApp();
+const payRef=q.get('reference')||q.get('trxref');
+if(payRef&&token()){history.replaceState(null,'','/');confirmPay(payRef)}
 </script></body></html>
