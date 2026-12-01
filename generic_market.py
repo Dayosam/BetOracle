@@ -933,4 +933,12 @@ def install(g):
         for path, fn in (("/api/stats-keys", stats_keys), ("/api/bb-sample", bb_sample)):
             app.add_api_route(path, fn, methods=["GET"])
             app.router.routes.insert(0, app.router.routes.pop())
+    # BetOracle add-ons, hooked here so app.py needs no extra lines. If one of them cannot load,
+    # it is skipped and logged, and everything else keeps working.
+    for _name in ("codes_patch", "premium"):
+        try:
+            __import__(_name).install(g)
+        except Exception:
+            traceback.print_exc()
+            print(f"{_name} NOT installed", flush=True)
     print("generic_market installed", flush=True)
