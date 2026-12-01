@@ -129,6 +129,13 @@ body.app #app{display:flex}
 .plan small{display:block;color:var(--mute);font-weight:500;font-size:13px}
 .plan b{font-size:18px;white-space:nowrap}
 .plan.best{border-color:var(--red)}
+.plan .ch{font-style:normal;background:var(--red);color:#fff;border-radius:99px;padding:8px 16px;font-size:14px;font-weight:700}
+.feat{list-style:none;padding:0;margin:14px 0 0;display:grid;gap:8px;font-size:15px;font-weight:500}
+.feat li{display:flex;gap:10px;align-items:flex-start;line-height:1.35}
+.feat svg{width:18px;height:18px;color:var(--win);flex:none;margin-top:2px}
+.pnote{color:var(--mute);font-size:13px;margin-top:12px;line-height:1.4}
+.planbar{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;width:calc(100% - 32px);max-width:720px;margin:10px auto 0;padding:10px 10px 10px 18px;background:var(--ash);border-radius:22px;font-weight:600;font-size:15px}
+.planbar button{border:0;background:var(--red);color:#fff;border-radius:99px;padding:10px 18px;font-weight:700;font-size:15px;white-space:nowrap}
 .slow{color:var(--mute);font-size:14px}
 .t strong{font-weight:700}
 .t .cd{display:inline-flex;margin:4px 6px 4px 0;border:0;cursor:pointer;color:var(--ink);transition:background .2s}
@@ -235,6 +242,7 @@ body.app #app{display:flex}
 
 <!-- chat -->
 <section id="app" aria-label="Chat">
+ <div class="planbar" id="planbar" hidden><span id="pbTxt"></span><button type="button" id="pbBtn">Go Premium</button></div>
  <div id="feed"><div class="wrap" id="wrap"></div></div>
  <div class="dock">
   <div class="bar">
@@ -343,9 +351,16 @@ body.app #app{display:flex}
 </div></div>
 
 <!-- plans -->
-<div class="ov mid" id="plans"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="plT">
- <h3 id="plT">Go premium</h3><p>Unlimited tickets at any odds, every day. Pay with Paystack.</p>
+<div class="ov mid" id="plans"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="plT" style="max-height:92vh;max-height:92dvh;overflow-y:auto">
+ <h3 id="plT">Go premium</h3>
+ <ul class="feat">
+  <li><svg aria-hidden="true"><use href="#ck"/></svg>Unlimited tickets at any odds, every day</li>
+  <li><svg aria-hidden="true"><use href="#ck"/></svg>Every market: GG, Over, 2UP, 1UP, double chance</li>
+  <li><svg aria-hidden="true"><use href="#ck"/></svg>Basketball and hockey tickets</li>
+  <li><svg aria-hidden="true"><use href="#ck"/></svg>Free for everyone: 1 ticket of about 2 odds a day, and code conversion</li>
+ </ul>
  <div class="plist" id="plist"></div>
+ <div class="pnote">Secure payment by Paystack. Extending adds time on top of what you have left.</div>
  <div class="msg" id="plMsg" role="status"></div>
  <div class="acts" style="grid-template-columns:1fr"><button class="no" id="plNo" type="button">Not now</button></div>
 </div></div>
@@ -562,7 +577,7 @@ function addMsg(role,text,cls){
  el.appendChild(t);wrap.appendChild(el);toEnd();return el}
 function toEnd(){requestAnimationFrame(()=>{feed.scrollTop=feed.scrollHeight})}
 
-const SUGGEST=['5 GG matches today','Your best 10 odds','5 Over 2.5 matches tomorrow','10 2UP matches today'];
+const SUGGEST=['2 odds today (free daily)','5 GG matches today','Your best 10 odds','5 Over 2.5 matches tomorrow','10 2UP matches today'];
 const book=()=>store.get('bo_book')||'MSport';
 function renderEmpty(){
  wrap.innerHTML='';
@@ -617,6 +632,7 @@ async function ask(text){
   if(!reply)throw new Error('No answer came back. Try again.');
   wait.remove();addMsg('assistant',reply);
   history_.push({role:'assistant',content:reply});saveHist();
+  if(reply.includes('[[upgrade]]'))loadPlan();
  }catch(e){
   wait.remove();history_.pop();
   addMsg('assistant',/failed to fetch|load failed|networkerror/i.test(e.message)?'Couldn’t reach the server. It may be restarting. Try again in a moment.':e.message,'err');
@@ -687,7 +703,11 @@ function paintPlan(){
  if(!plan)return;
  const head=plan.plan==='admin'?'Admin · unlimited':plan.plan==='premium'?'Premium':'Free plan';
  const sub=plan.plan==='admin'?'Free for you':plan.plan==='premium'?'Unlimited tickets until '+fdate(plan.until):'1 ticket of about '+plan.free_odds+' odds a day';
- $('#planTxt').innerHTML=head+'<small>'+sub+'</small>'}
+ $('#planTxt').innerHTML=head+'<small>'+sub+'</small>';
+ const pb=$('#planbar');
+ if(plan.plan==='admin')pb.hidden=true;
+ else if(plan.plan==='premium'){pb.hidden=false;$('#pbTxt').textContent='Premium until '+fdate(plan.until);$('#pbBtn').textContent='Extend'}
+ else{pb.hidden=false;$('#pbTxt').textContent=plan.free_used_today?'Free plan: today’s ticket used':'Free plan: 1 ticket of about '+plan.free_odds+' odds a day';$('#pbBtn').textContent='Go Premium'}}
 async function loadPlan(){try{plan=await api('/api/pay/status');paintPlan()}catch(_){}}
 async function openPlans(){
  closeSheet();
@@ -696,7 +716,7 @@ async function openPlans(){
  const box=$('#plist');box.innerHTML='';$('#plMsg').textContent='';$('#plMsg').className='msg';
  (plan?plan.plans:[]).forEach(p=>{
   const b=document.createElement('button');b.type='button';b.className='plan'+(p.id==='yearly'?' best':'');
-  b.innerHTML='<span>'+esc(p.label)+'<small>'+p.days+' days'+(p.save>0?' · save '+p.save+'%':'')+'</small></span><b>'+naira(p.naira)+'</b>';
+  b.innerHTML='<span>'+esc(p.label)+'<small>'+p.days+' days'+(p.save>0?' · save '+p.save+'%':'')+'</small></span><b>'+naira(p.naira)+'</b><i class="ch">Choose</i>';
   b.onclick=()=>checkout(p.id);box.appendChild(b)});
  $('#plans').classList.add('open')}
 async function checkout(id){
@@ -711,6 +731,7 @@ async function confirmPay(ref){
   w.querySelector('.t').innerHTML=render('Payment received. Premium is on until '+fdate(plan.until)+'. Ask for any ticket at any odds.')
  }catch(e){w.querySelector('.t').innerHTML=render(e.message)}
  toEnd()}
+$('#pbBtn').onclick=openPlans;
 $('#planRow').onclick=()=>{if(plan&&plan.plan==='admin')return;openPlans()};
 $('#plNo').onclick=()=>$('#plans').classList.remove('open');
 $('#plans').onclick=e=>{if(e.target.id==='plans')$('#plans').classList.remove('open')};
@@ -725,10 +746,10 @@ function enterApp(){
  $('#nav').innerHTML='<button class="btn sm" id="newc" type="button">New chat</button><button class="icon" id="gear" type="button" aria-label="Settings"><svg aria-hidden="true"><use href="#sl"/></svg></button>';
  $('#newc').onclick=()=>{if(busy)return;store.del('bo_sess');history_=[];saveHist();renderEmpty()};
  $('#gear').onclick=openSheet;
- history_=loadHist();renderAll();toEnd();
+ history_=loadHist();renderAll();toEnd();loadPlan();
  if(history_.length===0)setTimeout(()=>{if(innerWidth>820)input.focus()},50)}
 function signOut(expired){
- store.del('bo_token');store.del('bo_email');store.del('bo_sess');store.del(HKEY);history_=[];pending=null;
+ store.del('bo_token');store.del('bo_email');store.del('bo_sess');store.del(HKEY);history_=[];pending=null;plan=null;$('#planbar').hidden=true;
  document.body.classList.remove('app');document.body.style.overflow='';
  setNavSignedOut();
  demoOn=true;run();scrollTo(0,0);
