@@ -7,7 +7,12 @@
 <style>
 :root{--f:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;--bg:#fff;--surf:#fff;--ash:#F1F1F1;--ash2:#E4E4E4;--ink:#0B1F3A;--mute:#667286;--red:#E63A2E;--win:#1E8F5A;--navy:#0B1F3A;--hdr:rgba(255,255,255,.92);--bg0:rgba(255,255,255,0);--okbg:#E3F4EB;--sh:rgba(11,31,58,.1)}
 html{color-scheme:light}
-html[data-theme=dark]{color-scheme:dark;--bg:#0D1118;--surf:#161B25;--ash:#1F2633;--ash2:#2C3445;--ink:#EDF0F6;--mute:#98A3B7;--red:#EE4438;--win:#3FCB8A;--navy:#13233D;--hdr:rgba(13,17,24,.88);--bg0:rgba(13,17,24,0);--okbg:#14352A;--sh:rgba(0,0,0,.4)}
+/* true-black dark theme */
+html[data-theme=dark]{color-scheme:dark;--bg:#000;--surf:#101010;--ash:#1A1A1A;--ash2:#2A2A2A;--ink:#F2F2F2;--mute:#9A9A9F;--red:#EE4438;--win:#3FCB8A;--navy:#13233D;--hdr:rgba(0,0,0,.88);--bg0:rgba(0,0,0,0);--okbg:#0F2A20;--sh:rgba(0,0,0,.6)}
+html[data-theme=dark] .modal,html[data-theme=dark] .ov{background:rgba(0,0,0,.72)}
+html[data-theme=dark] .go:disabled,html[data-theme=dark] .full:disabled{background:#262626;color:#6B6B70}
+html[data-theme=dark] .t blockquote{color:#B5B5BA}
+html[data-theme=dark] input::placeholder,html[data-theme=dark] .bar textarea::placeholder{color:#6B6B70}
 *{box-sizing:border-box;margin:0}
 [hidden]{display:none!important}
 body{background:var(--bg);color:var(--ink);font:17px/1.6 var(--f);overflow-x:hidden}
@@ -238,7 +243,7 @@ body.app #app{display:flex}
 
 <section class="band"><h2>Ready for your first code?</h2><button class="btn red big" data-auth="signup">Create free account</button></section>
 </main>
-<footer>©️ <span id="yr"></span> BetOracle.ai. Bet responsibly. 18+ only.</footer>
+<footer>© <span id="yr"></span> BetOracle.ai. Bet responsibly. 18+ only.</footer>
 
 <!-- chat -->
 <section id="app" aria-label="Chat">
