@@ -935,7 +935,7 @@ def install(g):
             app.router.routes.insert(0, app.router.routes.pop())
     # BetOracle add-ons, hooked here so app.py needs no extra lines. If one of them cannot load,
     # it is skipped and logged, and everything else keeps working.
-    for _name in ("codes_patch", "match_list", "premium"):
+    for _name in ("codes_patch", "match_list", "multi_day", "premium"):
         try:
             __import__(_name).install(g)
         except Exception:
