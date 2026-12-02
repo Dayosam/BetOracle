@@ -266,6 +266,30 @@ def install(g):
 
     g["parse_numbers"] = parse_numbers
 
+    # free users get ONE day only: a range like "today to Friday" is cut to its first day.
+    # Several days in one ticket is a premium feature.
+    orig_dates = g["parse_dates"]
+
+    def parse_dates(t):
+        d_from, d_to, when = orig_dates(t)
+        if _free.get() and d_to != d_from:
+            now = g["today"]()
+            if d_from == now:
+                when = "today"
+            elif d_from == now + timedelta(days=1):
+                when = "tomorrow"
+            else:
+                when = d_from.strftime("%A")
+            return d_from, d_from, when
+        return d_from, d_to, when
+
+    g["parse_dates"] = parse_dates
+
+    orig_days_asked = g.get("days_asked")
+    if orig_days_asked:
+        # a free user is never told "3 days at most": they only ever get one day
+        g["days_asked"] = lambda t: 1 if _free.get() else orig_days_asked(t)
+
     def gated(fn):
         def wrapper(t, s, *a, **k):
             email = s.get("_email")
