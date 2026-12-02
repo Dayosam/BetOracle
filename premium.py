@@ -2,7 +2,8 @@
 
   - Free plan: ONE ticket a day, built to about 2 odds (FREE_ODDS). The next one is ready the next day
     (midnight, Nigeria time). Converting and reading booking codes stays free.
-  - Premium (Paystack): unlimited tickets at any odds. Monthly / 3 months / yearly.
+    Free accounts do NOT get the match list ("are there matches today?"): that is premium only.
+  - Premium (Paystack): unlimited tickets at any odds, and the match list. Monthly / 3 months / yearly.
   - Admins (ADMIN_EMAILS in auth.py): always unlimited, free. Checked on the server only.
 
 Environment variables (Render):
@@ -17,6 +18,10 @@ In the Paystack dashboard (Settings > API Keys & Webhooks) set the webhook URL t
 Hook (2 lines at the very end of app.py, after everything else):
     import premium
     premium.install(globals())
+
+IMPORTANT: in generic_market.py the add-ons must be installed in this order, so the match-list gate
+below wraps match_list from the outside:
+    for _name in ("codes_patch", "match_list", "premium"):
 """
 import os
 import re
@@ -55,6 +60,41 @@ _free = contextvars.ContextVar("bo_free_mode", default=False)
 LIMIT_MSG = ("You've used today's free ticket. A new one is ready tomorrow, "
              "or go premium for unlimited tickets at any odds.\n\n[[upgrade]]")
 BUSY_MSG = "I couldn't check your plan just now. Try again in a moment."
+MATCH_LIST_MSG = ("The match list is for premium members. The free plan gives you one ticket a day at about "
+                  f"{FREE_ODDS:g} odds. Go premium to see every match on SportyBet and build tickets at any odds.\n\n"
+                  "[[upgrade]]")
+
+# ---------- match-list questions (free accounts do not get these) ----------
+
+_LIST_WORD = re.compile(r"\b(matches|match|games|game|fixtures?)\b")
+_LIST_ASK = re.compile(
+    r"\b(are|is)\s+there\b|\bhow\s+many\b|\bshow\b|\blist\b|\bany\b|\bwhat\b|\bwhich\b|"
+    r"\btoday\b|\btomorrow\b|\btonight\b|\btonite\b|\ball\s+(the\s+)?(matches|games)\b")
+# anything that makes it a ticket request: numbers, odds, codes, markets
+_TICKET_WORD = re.compile(
+    r"\d|\b(gg|ng|ggs|btts|both\s+teams|over|under|odds?|codes?|tickets?|slips?|accumulators?|acca|"
+    r"win|wins|draw|corners?|cards?|goals?|shots?|fouls?|handicap|double\s+chance|dc|1x2|risky|safe|"
+    r"sure|best|banker|predictions?|picks?|book|convert|remove|reset)\b")
+
+
+def looks_like_match_list(msg, g=None):
+    """True when match_list.py would answer this message. Uses match_list's own rules, so the gate and the
+    answer can never disagree. If match_list cannot be imported, a built-in copy of the rules is used."""
+    text = (msg or "").strip()
+    t = text.lower()
+    if not t or len(t) > 120:
+        return False
+    try:
+        import match_list as ml
+        if g is not None and g["detect_code"](text):
+            return False
+        if ml.TICKET.search(t):
+            return False
+        return bool(ml.SUBJECT.search(t) and any(re.search(p, t) for p in ml.ASK))
+    except Exception:
+        if _TICKET_WORD.search(t):
+            return False
+        return bool(_LIST_WORD.search(t) and _LIST_ASK.search(t))
 
 
 def today_wat():
@@ -261,6 +301,25 @@ def install(g):
     g["build_ticket"] = gated(g["build_ticket"])
     import generic_market
     generic_market.build = gated(generic_market.build)
+
+    # match list ("are there matches today?"): premium and admins only. Free accounts get an upgrade
+    # message, and it does NOT use up their free ticket. This wraps the handler last, so it sees the
+    # message before match_list does (generic_market installs match_list before premium).
+    orig_handle = g["handle"]
+
+    def handle_gate(msg, s):
+        if looks_like_match_list(msg, g):
+            email = s.get("_email")
+            if email:
+                try:
+                    u = auth.load_user(email)
+                except Exception:
+                    return BUSY_MSG
+                if u and not status_of(u)["unlimited"]:
+                    return MATCH_LIST_MSG
+        return orig_handle(msg, s)
+
+    g["handle"] = handle_gate
 
     # /api/chat now needs a signed-in user, so the plan can be checked
     def chat2(c: Chat, authorization: str = Header("")):
