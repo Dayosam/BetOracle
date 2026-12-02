@@ -47,19 +47,19 @@ from cache import count_call
 
 load_dotenv()
 
-MAX_ANALYSE = int(os.getenv("MAX_ANALYSE", "48"))  # most matches whose form is checked per request
-BATCH = int(os.getenv("BATCH", "12"))  # matches checked per round (it stops once it has enough)
-TOTAL_BUDGET = float(os.getenv("TOTAL_BUDGET", "80"))  # seconds for the whole request
-FORM_BUDGET = float(os.getenv("FORM_BUDGET", "30"))  # seconds allowed for loading team stats
+MAX_ANALYSE = int(os.getenv("MAX_ANALYSE", "48"))        # most matches whose form is checked per request
+BATCH = int(os.getenv("BATCH", "12"))                    # matches checked per round (it stops once it has enough)
+TOTAL_BUDGET = float(os.getenv("TOTAL_BUDGET", "80"))    # seconds for the whole request
+FORM_BUDGET = float(os.getenv("FORM_BUDGET", "30"))      # seconds allowed for loading team stats
 EVENTS_BUDGET = float(os.getenv("EVENTS_BUDGET", "50"))  # seconds allowed for SportyBet's match list
 MARKET_BUDGET = float(os.getenv("MARKET_BUDGET", "20"))  # seconds allowed for extra SportyBet lookups
 GG_MAX_SHARE = float(os.getenv("GG_MAX_SHARE", "0.25"))  # GG may be at most this share of a mixed ticket (min 1)
-MIN_ODDS = float(os.getenv("MIN_ODDS", "1.20"))  # no pick with odds below this is ever used
+MIN_ODDS = float(os.getenv("MIN_ODDS", "1.20"))          # no pick with odds below this is ever used
 UP_MIN_ODDS = float(os.getenv("UP_MIN_ODDS", str(MIN_ODDS)))  # 1UP / 2UP odds below this are not used
-FORM_N = 10  # last N finished matches per team
-MIN_FORM = 6  # need at least this many matches of data
+FORM_N = 10                                              # last N finished matches per team
+MIN_FORM = 6                                             # need at least this many matches of data
 
-WAT = timezone(timedelta(hours=1))  # Nigeria time
+WAT = timezone(timedelta(hours=1))                       # Nigeria time
 
 SESSIONS = {}
 
@@ -1172,8 +1172,12 @@ def resolve_pick(c, allow_up_lookup=True):
     return None, "market not listed on SportyBet"
 
 
-def warm_up_pages(cands, limit=16):
-    """Load the SportyBet event pages of the first 1UP / 2UP candidates in parallel."""
+def warm_up_pages(cands, limit=10):
+    """Load the SportyBet event pages of the first 1UP / 2UP / page-market candidates, gently:
+    nothing at all during a SportyBet cooldown, 2 pages at a time, with a short pause."""
+
+    if sportybet._cooling():
+        return
 
     ids = []
     for c in cands:
@@ -1185,8 +1189,12 @@ def warm_up_pages(cands, limit=16):
     if not ids:
         return
 
-    ex = ThreadPoolExecutor(max_workers=4)
-    futs = [ex.submit(sportybet.event_markets, i) for i in ids]
+    def load(i):
+        time.sleep(0.3)
+        return sportybet.event_markets(i)
+
+    ex = ThreadPoolExecutor(max_workers=2)
+    futs = [ex.submit(load, i) for i in ids]
     wait(futs, timeout=MARKET_BUDGET)
     ex.shutdown(wait=False, cancel_futures=True)
 
