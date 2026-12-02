@@ -19,6 +19,10 @@ up_pick() reads them from the event page by NAME (same method as the SportyTips 
 
 FIX: a selection reference is 'eventId|marketId|specifier|outcomeId', but a specifier can itself
 contain '|' (quarter and period markets, e.g. 'total=31.5|quarternr=1'). split_ref() reads it safely.
+
+NEW (rate limit): on bizCode 19411 the adapter does NOT retry. It starts a cooldown
+(SPORTYBET_COOLDOWN seconds, default 300) during which it makes no SportyBet calls at all.
+If a refresh of the event list fails, the last good list is served instead (stale beats nothing).
 """
 import os, re, json, time, threading
 from urllib.error import HTTPError, URLError
@@ -54,8 +58,15 @@ VIRTUAL_RE = re.compile(
     r"\bsrl\b|simulated|virtual|e-?soccer|e-?football|cyber|volta|battle\s*-?\s*\d+\s*min", re.I)
 _EV_LOCK = threading.Lock()
 EVENTS_TTL = int(os.getenv("SPORTYBET_EVENTS_TTL", "1800"))   # seconds the event list is reused
+MAX_PAGES = int(os.getenv("SPORTYBET_MAX_PAGES", "15"))       # SportyTips uses 15; fewer pages = fewer requests
+PAGE_PAUSE = float(os.getenv("SPORTYBET_PAGE_PAUSE", "0.4"))  # seconds between pages, so it is not one fast burst
 _EV_MEM = {}      # sport -> (time, events)
 _MK_MEM = {}      # event id -> (time, event page data)
+
+# cooldown after a rate limit (bizCode 19411): no SportyBet calls until this time
+_COOL = {"until": 0}
+COOLDOWN = int(os.getenv("SPORTYBET_COOLDOWN", "300"))
+RATE_MSG = "SportyBet is rate limiting this server. Wait a few minutes and retry."
 
 BLOCKED_MSG = ("SportyBet bot protection (HTTP 202) is blocking this server's connection. "
                "Run BetOracle from your own computer, or set SPORTYBET_PROXY.")
@@ -73,6 +84,15 @@ def split_ref(ref):
     return event_id, market_id, specifier, outcome_id
 
 
+def _start_cooldown(why):
+    _COOL["until"] = time.time() + COOLDOWN
+    print(f"SPORTYBET COOLDOWN {COOLDOWN}s ({why})", flush=True)
+
+
+def _cooling():
+    return time.time() < _COOL["until"]
+
+
 def _http(method, path, params=None, body=None):
     url = BASE + path + ("?" + urlencode(params) if params else "")
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -84,7 +104,8 @@ def _http(method, path, params=None, body=None):
             raw = resp.read().decode("utf-8", "replace")
     except HTTPError as e:
         if e.code == 429:
-            raise _Retry("HTTP 429 (rate limit)")
+            _start_cooldown("HTTP 429")
+            raise RuntimeError(RATE_MSG)
         print(f"SPORTYBET ERROR: HTTP {e.code} on {path}", flush=True)
         raise RuntimeError(f"SportyBet answered HTTP {e.code} on {path}")
     except (URLError, OSError) as e:
@@ -102,6 +123,8 @@ def _http(method, path, params=None, body=None):
 
 def _get(path, params=None, ttl=300):
     def call():
+        if _cooling():
+            raise RuntimeError(RATE_MSG)
         last = ""
         for wait in (0, 4, 10):
             time.sleep(wait)
@@ -113,9 +136,10 @@ def _get(path, params=None, ttl=300):
                 continue
 
             if j.get("bizCode") == 19411:
-                last = "bizCode 19411 (rate limit)"
+                # do not retry a rate limit: it only keeps the limiter tripped
                 print("SPORTYBET BIZCODE 19411 (Rate Limit)", flush=True)
-                continue
+                _start_cooldown("bizCode 19411")
+                raise RuntimeError(RATE_MSG)
 
             if j.get("bizCode") not in (None, 10000):
                 print(f"SPORTYBET BIZCODE ERROR: {j.get('bizCode')} - {j.get('message')}", flush=True)
@@ -123,7 +147,7 @@ def _get(path, params=None, ttl=300):
 
             return j.get("data")
 
-        raise RuntimeError(f"SportyBet is rate limiting or unreachable ({last}). Wait a few minutes and retry.")
+        raise RuntimeError(f"SportyBet is unreachable ({last}). Wait a few minutes and retry.")
     if ttl <= 0:      # kept in this process's memory by the caller, not in cache.py / Upstash
         return call()
     return cached("sb:" + path + repr(sorted((params or {}).items())), ttl, call)
@@ -133,7 +157,7 @@ def _events_locked(sport):
     sid = SPORTS.get(sport.lower())
     if not sid: raise ValueError(f"Unknown sport '{sport}'. Known: {', '.join(SPORTS)}")
     out, page = [], 1
-    while page <= 40:
+    while page <= MAX_PAGES:
         d = _get("/factsCenter/pcUpcomingEvents",
                  {"sportId": sid, "marketId": LIST_IDS, "pageSize": 100, "pageNum": page, "todayGames": "false"}, 0) or {}
         for t in d.get("tournaments") or []:
@@ -147,6 +171,7 @@ def _events_locked(sport):
                             "markets": e.get("markets") or []})
         if page * 100 >= d.get("totalNum", 0) or not d.get("tournaments"): break
         page += 1
+        time.sleep(PAGE_PAUSE)
     return out
 
 
@@ -156,7 +181,14 @@ def _events(sport):
         hit = _EV_MEM.get(sport.lower())
         if hit and time.time() - hit[0] < EVENTS_TTL:
             return hit[1]
-        data = _events_locked(sport)
+        try:
+            data = _events_locked(sport)
+        except Exception as e:
+            if hit:
+                # refresh failed (rate limit, network): an old list is better than no list
+                print(f"SPORTYBET: refresh failed ({str(e)[:80]}), serving the older list", flush=True)
+                return hit[1]
+            raise
         _EV_MEM[sport.lower()] = (time.time(), data)
         return data
 
@@ -366,6 +398,8 @@ def book(selections):
     refs = [s.get("ref") for s in selections]
     if not refs or not all(refs): raise ValueError("Every selection needs the ref returned by get_markets.")
     if len(refs) > 50: raise ValueError("SportyBet allows at most 50 legs per code. Split the ticket first.")
+    if _cooling():
+        raise RuntimeError(RATE_MSG)
     items = []
     for ref in refs:
         eid, mid, spec, oid = split_ref(ref)
@@ -382,6 +416,9 @@ def book(selections):
     else:
         raise RuntimeError(f"SportyBet booking failed ({last}). Wait a minute and try again.")
 
+    if j.get("bizCode") == 19411:
+        _start_cooldown("bizCode 19411 on booking")
+        raise RuntimeError(RATE_MSG)
     if j.get("bizCode") not in (None, 10000): raise RuntimeError(f"SportyBet refused the booking ({j.get('bizCode')}: {j.get('message')}).")
     d = j.get("data") or {}
     if d.get("unavailableOutcomes"): raise RuntimeError(f'{len(d["unavailableOutcomes"])} leg(s) are unavailable (suspended or already started). Replace them and book again.')
