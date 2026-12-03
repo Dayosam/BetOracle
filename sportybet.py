@@ -23,6 +23,9 @@ contain '|' (quarter and period markets, e.g. 'total=31.5|quarternr=1'). split_r
 NEW (rate limit): on bizCode 19411 the adapter does NOT retry. It starts a cooldown
 (SPORTYBET_COOLDOWN seconds, default 300) during which it makes no SportyBet calls at all.
 If a refresh of the event list fails, the last good list is served instead (stale beats nothing).
+
+NEW (relay): every SportyBet call goes through a Cloudflare Worker relay (BASE below) and
+carries the x-relay-key header, so SportyBet sees Cloudflare's IP instead of Render's.
 """
 import os, re, json, time, threading
 from urllib.error import HTTPError, URLError
@@ -32,7 +35,8 @@ from datetime import datetime, timezone, timedelta
 from difflib import SequenceMatcher
 from cache import cached
 
-BASE = "https://www.sportybet.com/api/ng"
+# EDIT 1: calls go to the Cloudflare Worker relay, not straight to SportyBet
+BASE = "https://sbrelay.adedayo3436.workers.dev/api/ng"
 
 HEAD = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36",
@@ -41,6 +45,7 @@ HEAD = {
     "clientid": "web",
     "operid": "2",
     "platform": "web",
+    "x-relay-key": "adedayo3436",   # EDIT 2: must match the key inside the Worker
 }
 
 SPORTS = {"football": "sr:sport:1", "basketball": "sr:sport:2", "baseball": "sr:sport:3", "ice hockey": "sr:sport:4", "tennis": "sr:sport:5",
@@ -106,6 +111,9 @@ def _http(method, path, params=None, body=None):
         if e.code == 429:
             _start_cooldown("HTTP 429")
             raise RuntimeError(RATE_MSG)
+        if e.code == 403:
+            print("RELAY ERROR: HTTP 403 forbidden - the x-relay-key does not match the Worker", flush=True)
+            raise RuntimeError("The relay refused the request (403). Check that the key in the Worker and in sportybet_provider.py match exactly.")
         print(f"SPORTYBET ERROR: HTTP {e.code} on {path}", flush=True)
         raise RuntimeError(f"SportyBet answered HTTP {e.code} on {path}")
     except (URLError, OSError) as e:
